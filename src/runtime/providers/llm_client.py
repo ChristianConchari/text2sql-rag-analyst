@@ -18,6 +18,8 @@ from typing import Protocol
 
 import yaml
 
+from src.runtime import usage as token_usage
+
 DEFAULT_CONFIG = Path(__file__).resolve().parents[3] / "configs" / "model" / "llm.yaml"
 
 
@@ -100,6 +102,7 @@ class LLMClient:
         })
         usage = out.get("usage")
         self.last_usage = usage if isinstance(usage, dict) else None
+        token_usage.record((self.last_usage or {}).get("prompt_tokens"), (self.last_usage or {}).get("completion_tokens"))
         try:
             return out["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as e:
@@ -141,6 +144,8 @@ class OllamaNativeClient(LLMClient):
         if self.keep_alive:
             body["keep_alive"] = self.keep_alive
         out = self._request("POST", "/api/chat", body, base_url=self._native_base())
+        counts = out if isinstance(out, dict) else {}
+        token_usage.record(counts.get("prompt_eval_count"), counts.get("eval_count"))
         try:
             text = out["message"]["content"]
         except (KeyError, TypeError) as e:
