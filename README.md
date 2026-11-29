@@ -46,7 +46,7 @@ model output (`src/runtime/trace.py`). `GET /api/health` returns `{"status": "ok
 
 **Audit log.** `app.main` appends one JSON line per question that reaches the pipeline to `logs/audit.jsonl`
 (git-ignored; `AUDIT_LOG_PATH` changes the path): request id, UTC time, route, status, question length, SQL with
-every literal replaced by `?` and its aliases renamed, row count, attempts, each agent's and guardrail's step from
+every literal replaced by `?` and its aliases renamed (a PIVOT/UNPIVOT query is stored as `<no analizable>`), row count, attempts, each agent's and guardrail's step from
 the trace, citation labels, latency, model and token counts (null if the server did not report them). It does not
 store the question, row values, answers, warnings or error messages; a request that raises is recorded with status
 `exception` and the exception class name. Requests rejected by validation (422) and `/api/health` are not recorded.

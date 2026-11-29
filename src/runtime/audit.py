@@ -42,7 +42,8 @@ log = logging.getLogger(__name__)
 
 def _declared_names(tree: exp.Expression) -> list[exp.Expression]:
     """Identifiers whose text the query author chose: column and table aliases, CTE, window, lambda and list
-    comprehension variable, struct and union field names, and any name that is not a plain word (a quoted string used as an identifier)."""
+    comprehension variable, struct and union field names, and any name that is not a plain word (a quoted string
+    used as an identifier)."""
     names: list = []
     for node in tree.walk():
         if isinstance(node, exp.Alias):
