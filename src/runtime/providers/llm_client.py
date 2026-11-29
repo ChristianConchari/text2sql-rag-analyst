@@ -144,6 +144,8 @@ class OllamaNativeClient(LLMClient):
         if self.keep_alive:
             body["keep_alive"] = self.keep_alive
         out = self._request("POST", "/api/chat", body, base_url=self._native_base())
+        counts = out if isinstance(out, dict) else {}
+        token_usage.record(counts.get("prompt_eval_count"), counts.get("eval_count"))
         try:
             text = out["message"]["content"]
         except (KeyError, TypeError) as e:
@@ -153,7 +155,6 @@ class OllamaNativeClient(LLMClient):
         self.last_usage = {k: out.get(k) for k in keys}
         self.last_usage["prompt_tokens"], self.last_usage["completion_tokens"] = out.get("prompt_eval_count"), out.get("eval_count")
         self.last_usage["done_reason"] = out.get("done_reason")
-        token_usage.record(out.get("prompt_eval_count"), out.get("eval_count"))
         return text
 
 

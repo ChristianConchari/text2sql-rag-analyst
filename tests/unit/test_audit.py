@@ -1,5 +1,7 @@
 """The audit log: one whitelisted line per request, no personal data, and it never takes the API down."""
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import duckdb
@@ -16,7 +18,7 @@ from src.rag.retrievers.embedding_cache import EmbeddingCache
 from src.runtime import usage
 from src.runtime.audit import DEFAULT_PATH, UNPARSEABLE, AuditLog, redact_sql
 from src.runtime.pipelines.text2sql import Text2SQLPipeline
-from src.runtime.providers.llm_client import FakeLLM, LLMClient, LLMConfig, OllamaNativeClient
+from src.runtime.providers.llm_client import FakeLLM, LLMClient, LLMConfig, LLMError, OllamaNativeClient
 
 ROOT = Path(__file__).resolve().parents[2]
 POLICY = load_policy(ROOT / "configs/domain/chilecompra.yaml")
@@ -139,6 +141,45 @@ def test_exception_is_recorded_without_its_message(db, audit_path):
     assert "boom" not in text and "Juan" not in text
 
 
+@pytest.mark.parametrize("replies,route,status", [
+    (["no idea"], "unknown", "needs_clarification"),
+    (['{"route": "sql"}', "NO_SQL: sin datos de Juan Perez"], "sql", "declined"),
+    (['{"route": "sql"}'] + [sql_block("DELETE FROM oc_lineas")] * 4, "sql", "failed"),
+])
+def test_unanswered_requests_are_recorded(db, audit_path, replies, route, status):
+    ask(client(FakeLLM(replies), db, audit_path))
+    [rec] = lines(audit_path)
+    assert (rec["route"], rec["status"], rec["sql_redacted"], rec["row_count"]) == (route, status, None, 0)
+    assert "Perez" not in audit_path.read_text(encoding="utf-8")
+
+
+def test_requests_that_do_not_reach_the_pipeline_write_nothing(db, audit_path):
+    c = client(FakeLLM(), db, audit_path)
+    assert c.post("/api/ask", json={"question": ""}).status_code == 422
+    assert c.get("/api/health").status_code == 200
+    assert not audit_path.exists()
+
+
+def test_concurrent_requests_keep_their_own_tokens(db, audit_path):
+    n = 4
+    barrier = threading.Barrier(n, timeout=10)     # every request has its usage scope open at once
+
+    class Echo(UsageLLM):
+        def _request(self, method, path, body=None, timeout=None, base_url=None):
+            barrier.wait()
+            size = int(body["messages"][-1]["content"].split("#")[1].split()[0])
+            return {"choices": [{"message": {"content": '{"route": "refuse"}'}}], "usage": tokens(size, size)}
+
+    c = client(Echo([]), db, audit_path)
+    with ThreadPoolExecutor(n) as pool:
+        bodies = list(pool.map(lambda i: ask(c, f"#{i} " + "x" * i), range(1, n + 1)))
+    records = {r["request_id"]: r for r in lines(audit_path)}
+    assert len(records) == n
+    for i, body in enumerate(bodies, 1):
+        rec = records[body["request_id"]]
+        assert (rec["prompt_tokens"], rec["completion_tokens"], rec["question_chars"]) == (i, i, len(f"#{i} ") + i)
+
+
 # ---------- fail-open ----------
 def test_unwritable_log_does_not_fail_the_request(db, tmp_path, monkeypatch, caplog):
     monkeypatch.setenv("AUDIT_LOG_PATH", str(tmp_path))      # a directory
@@ -146,6 +187,17 @@ def test_unwritable_log_does_not_fail_the_request(db, tmp_path, monkeypatch, cap
     ctx = build_schema_context(ROOT / "domains/chilecompra/glossary.yaml", POLICY.blocked_columns)
     app = create_app(Text2SQLPipeline(FakeLLM(['{"route": "refuse"}']), POLICY, db, build_sql_system(ctx)), audit_log=log)
     assert TestClient(app).post("/api/ask", json={"question": "x"}).status_code == 200
+    assert "audit log write failed: IsADirectoryError" in caplog.text
+
+
+def test_pipeline_and_audit_failing_together_keep_the_pipeline_error(db, tmp_path, caplog):
+    class Broken(FakeLLM):
+        def chat(self, messages, max_tokens=512, temperature=None):
+            raise ZeroDivisionError("boom")
+
+    c = client(Broken(), db, tmp_path)             # the log path is a directory
+    with pytest.raises(ZeroDivisionError):
+        TestClient(c.app).post("/api/ask", json={"question": "x"})
     assert "audit log write failed: IsADirectoryError" in caplog.text
 
 
@@ -183,10 +235,23 @@ def test_redact_renames_aliases_consistently():
     "SELECT $$Juan Perez$$",
     "PRAGMA juan = 'perez'",
     "SELECT 1; SELECT 'Juan Perez'",
+    "SELECT x FROM t WHERE y = :juan AND z = $perez",
+    "SELECT CAST(x AS STRUCT(juan INT, perez VARCHAR)) FROM t",
+    "SELECT x::UNION(juan INT, perez VARCHAR) FROM t",
+    "SELECT x::STRUCT(juan STRUCT(perez INT))[] FROM t",
+    "SELECT [juan + perez FOR juan, perez IN x IF juan > 0] FROM t",
+    "SELECT * FROM t PIVOT (sum(x) FOR y IN (juan, perez))",
+    "SELECT * FROM (PIVOT t ON juan USING sum(perez))",
+    "SELECT * FROM t UNPIVOT (juan FOR perez IN (a, b))",
+    "UNPIVOT t ON a, b INTO NAME juan VALUE perez",
 ])
 def test_redact_never_keeps_the_name(sql):
     out = redact_sql(sql).lower()
     assert "juan" not in out and "perez" not in out
+
+
+def test_redact_named_placeholders_become_anonymous():
+    assert redact_sql("SELECT x FROM t WHERE y = :perez AND z = $juan") == "SELECT x FROM t WHERE y = ? AND z = ?"
 
 
 def test_redact_keeps_date_units():
@@ -238,6 +303,30 @@ def test_fake_llm_reports_no_tokens(db, audit_path):
     ask(client(sql_llm(), db, audit_path))
     [rec] = lines(audit_path)
     assert rec["prompt_tokens"] is None and rec["completion_tokens"] is None
+
+
+@pytest.mark.parametrize("prompt,completion", [(True, False), (3, True), (3, None)])
+def test_non_integer_counts_are_unknown(prompt, completion):
+    with usage.usage_scope() as u:
+        usage.record(prompt, completion)
+    assert u == usage.Usage(1, 0, 0, True)
+
+
+def test_a_partial_usage_dict_makes_the_totals_null(db, audit_path):
+    ask(client(UsageLLM([('{"route": "refuse"}', {"prompt_tokens": 5})]), db, audit_path))
+    [rec] = lines(audit_path)
+    assert rec["prompt_tokens"] is None and rec["completion_tokens"] is None
+
+
+@pytest.mark.parametrize("reply", [{}, {"message": None}, []])
+def test_native_client_malformed_reply_marks_usage_unknown(reply):
+    class Native(OllamaNativeClient):
+        def _request(self, *args, **kwargs):
+            return reply
+
+    with usage.usage_scope() as u, pytest.raises(LLMError):
+        Native(LLMConfig("local", "http://unused/v1", "m")).chat([])
+    assert u == usage.Usage(1, 0, 0, True)
 
 
 def test_native_client_reports_tokens_and_no_scope_is_a_noop():

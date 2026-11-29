@@ -38,7 +38,7 @@ def record(prompt: int | None, completion: int | None) -> None:
     if usage is None:
         return
     usage.calls += 1
-    if isinstance(prompt, int) and isinstance(completion, int):
+    if type(prompt) is int and type(completion) is int:    # `bool` is an `int` subclass, not a count
         usage.prompt_tokens += prompt
         usage.completion_tokens += completion
     else:

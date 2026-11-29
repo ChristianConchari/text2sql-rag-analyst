@@ -31,6 +31,7 @@ STEP_FIELDS = ("agent", "outcome", "detail", "attempt", "duration_ms")
 
 _LITERALS = (exp.Literal, exp.National, exp.RawString, exp.HexString, exp.BitString, exp.ByteString,
              exp.UnicodeString, exp.Heredoc,
+             exp.Placeholder,    # `:name` and `$name` carry an author-chosen name
              exp.JSONPath)    # not a Literal in sqlglot, but it holds the text of `x->'$.key'`
 # sqlglot turns some string arguments into bare words (`date_trunc('month', x)`): only date units are kept.
 _DATE_UNITS = frozenset("YEAR QUARTER MONTH WEEK DAY HOUR MINUTE SECOND MILLISECOND MICROSECOND DECADE CENTURY "
@@ -40,8 +41,8 @@ log = logging.getLogger(__name__)
 
 
 def _declared_names(tree: exp.Expression) -> list[exp.Expression]:
-    """Identifiers whose text the query author chose: column and table aliases, CTE, window, lambda parameter and
-    struct field names, and any name that is not a plain word (a quoted string used as an identifier)."""
+    """Identifiers whose text the query author chose: column and table aliases, CTE, window, lambda and list
+    comprehension variable, struct and union field names, and any name that is not a plain word (a quoted string used as an identifier)."""
     names: list = []
     for node in tree.walk():
         if isinstance(node, exp.Alias):
@@ -56,8 +57,10 @@ def _declared_names(tree: exp.Expression) -> list[exp.Expression]:
                 names.append(node.this)
         elif isinstance(node, exp.Lambda):
             names += node.expressions
-        elif isinstance(node, exp.PropertyEQ):
+        elif isinstance(node, (exp.PropertyEQ, exp.ColumnDef)):
             names.append(node.this)
+        elif isinstance(node, exp.Comprehension):
+            names += [node.args.get("expression"), node.args.get("position")]
         elif isinstance(node, exp.Identifier) and not _PLAIN_NAME.fullmatch(node.name):
             names.append(node)
     return [n for n in names if isinstance(n, exp.Identifier)]
@@ -73,7 +76,9 @@ def redact_sql(sql: str | None) -> str | None:
     try:
         statements = sqlglot.parse(sql, read="duckdb")
         # Anything but one query is refused: sqlglot keeps the raw text of statements it does not understand.
-        if len(statements) != 1 or not isinstance(statements[0], exp.Query) or statements[0].find(exp.Command):
+        # So is PIVOT/UNPIVOT: it turns author text into column names that look like any other column.
+        if (len(statements) != 1 or not isinstance(statements[0], exp.Query)
+                or statements[0].find(exp.Command, exp.Pivot)):
             return UNPARSEABLE
         tree = statements[0].transform(lambda n: exp.Placeholder() if isinstance(n, _LITERALS) else n)
         renamed: dict[str, str] = {}
