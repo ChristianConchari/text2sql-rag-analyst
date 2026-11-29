@@ -18,6 +18,8 @@ from typing import Protocol
 
 import yaml
 
+from src.runtime import usage as token_usage
+
 DEFAULT_CONFIG = Path(__file__).resolve().parents[3] / "configs" / "model" / "llm.yaml"
 
 
@@ -100,6 +102,7 @@ class LLMClient:
         })
         usage = out.get("usage")
         self.last_usage = usage if isinstance(usage, dict) else None
+        token_usage.record((self.last_usage or {}).get("prompt_tokens"), (self.last_usage or {}).get("completion_tokens"))
         try:
             return out["choices"][0]["message"]["content"]
         except (KeyError, IndexError, TypeError) as e:
@@ -150,6 +153,7 @@ class OllamaNativeClient(LLMClient):
         self.last_usage = {k: out.get(k) for k in keys}
         self.last_usage["prompt_tokens"], self.last_usage["completion_tokens"] = out.get("prompt_eval_count"), out.get("eval_count")
         self.last_usage["done_reason"] = out.get("done_reason")
+        token_usage.record(out.get("prompt_eval_count"), out.get("eval_count"))
         return text
 
 

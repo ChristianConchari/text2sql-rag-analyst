@@ -44,6 +44,14 @@ verifier on the docs route) with an outcome (`ok | objection | error | skipped`)
 written by the app (counts, violation codes, fixed phrases): it never contains row values, database error text or
 model output (`src/runtime/trace.py`). `GET /api/health` returns `{"status": "ok"}`.
 
+**Audit log.** `app.main` appends one JSON line per question that reaches the pipeline to `logs/audit.jsonl`
+(git-ignored; `AUDIT_LOG_PATH` changes the path): request id, UTC time, route, status, question length, SQL with
+every literal replaced by `?` and its aliases renamed, row count, attempts, each agent's and guardrail's step from
+the trace, citation labels, latency, model and token counts (null if the server did not report them). It does not
+store the question, row values, answers, warnings or error messages; a request that raises is recorded with status
+`exception` and the exception class name. Requests rejected by validation (422) and `/api/health` are not recorded.
+If the line cannot be written, the error is logged and the request is still answered. There is no rotation.
+
 ### Web UI
 
 ```bash
