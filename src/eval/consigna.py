@@ -177,8 +177,9 @@ def context_coverage(records: list[dict], include_extra: bool = True) -> dict:
 
     in_corpus_with_gold: in-corpus questions with at least one gold article in the context;
     gold_in_context / retrieved: pooled share of context articles that are gold;
-    cited / retrieved_when_cited: pooled share of context articles the answer cited (status "ok" only);
+    cited / retrieved_when_cited: pooled share of context articles the answer cited (docs route, status "ok" only);
     out_of_corpus_empty: out-of-corpus questions that got an empty context.
+    In-corpus records without `gold` (e.g. router cases answered by the docs route) are not scored.
     """
     inside = with_gold = gold_n = retrieved_n = cited_n = cited_base = outside = empty = 0
     for r in records:
@@ -189,12 +190,14 @@ def context_coverage(records: list[dict], include_extra: bool = True) -> dict:
             outside += 1
             empty += not context
             continue
+        if r.get("gold") is None:
+            continue
         gold = set(r["gold"]) | (set(r.get("gold_extra") or []) if include_extra else set())
         inside += 1
         with_gold += bool(context & gold)
         gold_n += len(context & gold)
         retrieved_n += len(context)
-        if r.get("cited") is not None and r.get("status") == "ok":
+        if r.get("cited") is not None and r.get("route") == "docs" and r.get("status") == "ok":
             cited_n += len(context & set(r["cited"]))
             cited_base += len(context)
     return {"in_corpus": inside, "in_corpus_with_gold": with_gold, "gold_in_context": gold_n,

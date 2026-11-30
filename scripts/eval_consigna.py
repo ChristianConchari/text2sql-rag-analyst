@@ -40,11 +40,13 @@ from src.rag.retrievers.corpus import load_chunks  # noqa: E402
 from src.rag.retrievers.dense import build_dense_retriever, load_retrieval_config  # noqa: E402
 from src.runtime.pipelines.text2sql import build_default_pipeline  # noqa: E402
 from src.runtime.providers.llm_client import ChatModel, LLMError, MeteredLLM, OllamaNativeClient, load_config  # noqa: E402
+from src.runtime.trace import EXECUTOR  # noqa: E402
 from src.toolkits.db.executor import run_query  # noqa: E402
 
 DOC_GROUPS = ("docs", "docs_out_of_corpus")
 RANK_K = 10
 KS = (1, 3, 5)
+REDACTED_REPLY = "(omitida: respuesta posterior a un error de ejecución, puede repetir datos de la base)"
 
 
 class RecordingLLM(MeteredLLM):
@@ -173,9 +175,10 @@ def run_case(pipe, llm: RecordingLLM, case: dict, ref_sql: dict[str, str], doc_q
         rec["retrieval_ms"] = round((time.perf_counter() - t0) * 1000, 2)
         rec["retrieved"] = [p.art_id for p in passages]
         rec["retrieved_scores"] = [round(p.score, 4) for p in passages]
-        ids = {passage_key(p): p.art_id for p in passages}
-        keys = [citation_key(c["norma"], c["article"]) for c in a.citations]
-        rec["cited"] = [ids.get(k, k) for k in keys]
+        if a.route == "docs":
+            ids = {passage_key(p): p.art_id for p in passages}
+            keys = [citation_key(c["norma"], c["article"]) for c in a.citations]
+            rec["cited"] = [ids.get(k, k) for k in keys]
     if is_doc_case:
         q = next(q for q in doc_questions if q["id"] == case["id"])
         rec["gold"], rec["gold_extra"] = q.get("gold", []), q.get("gold_extra", [])
@@ -184,7 +187,7 @@ def run_case(pipe, llm: RecordingLLM, case: dict, ref_sql: dict[str, str], doc_q
         if not rec["out_of_corpus"]:
             keys = {citation_key(c["norma"], c["article"]) for c in a.citations}
             rec["gold_hit"] = bool(gold_keys(q) & keys)
-            if a.status == "ok" and pipe.retriever is not None:
+            if a.route == "docs" and a.status == "ok" and pipe.retriever is not None:
                 embedder = pipe.retriever.embedder
                 rec["similarity"] = similarity(embedder, a.answer, rec["gold"] + rec["gold_extra"], texts)
                 # Baseline: the same answer against the gold of the next in-corpus question of the file (cyclic).
@@ -240,7 +243,8 @@ def write_dialogues(dialogues: list, n: int, path: Path) -> None:
     """A sample of generator <-> verifier dialogues to grade by hand: those with objections first.
 
     Only the replies of the SQL generator and the document writer, plus the trace (safe by contract). The composer's
-    text (built from rows) and the raw feedback (may quote database errors) are never written.
+    text (built from rows) and the raw feedback (may quote database errors) are never written. SQL generator replies
+    given after an execution error are omitted: the model saw the database message and may repeat it.
     """
     spoken = [d for d in dialogues if any(role in ("sql_generator", "doc_writer") for role, _ in d[2])]
     objected = [d for d in spoken if any(s["outcome"] in ("objection", "error") for s in d[1]["trace"])]
@@ -257,7 +261,12 @@ def write_dialogues(dialogues: list, n: int, path: Path) -> None:
         lines += [f"## {case['id']} ({case['group']}, ruta {rec['route']}, estado {rec['status']})", "",
                   f"Pregunta: {case['question']}", "", "Traza:", ""]
         lines += [f"- {s['agent']} [{s['outcome']}]: {s['detail']}" for s in rec["trace"]]
-        for i, (_, text) in enumerate([r for r in replies if r[0] in ("sql_generator", "doc_writer")], 1):
+        # The n-th SQL generator reply is attempt n: later ones had the database error in their prompt.
+        failed_at = min((s["attempt"] for s in rec["trace"] if s["agent"] == EXECUTOR and s["outcome"] == "error"),
+                        default=None)
+        for i, (role, text) in enumerate([r for r in replies if r[0] in ("sql_generator", "doc_writer")], 1):
+            if role == "sql_generator" and failed_at is not None and i > failed_at:
+                text = REDACTED_REPLY
             lines += ["", f"Respuesta {i} del generador:", "", "~~~~", text.strip(), "~~~~"]
         lines += ["", "Nota: ", ""]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8")

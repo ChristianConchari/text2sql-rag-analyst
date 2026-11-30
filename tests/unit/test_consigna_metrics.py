@@ -135,10 +135,12 @@ def test_context_coverage():
         rec("c", "docs", route="docs", status="declined", retrieved=["e"], cited=[], gold=["g"], gold_extra=["e"]),
         rec("d", "docs_out_of_corpus", retrieved=[], gold=[], out_of_corpus=True),
         rec("e", "docs_out_of_corpus", retrieved=["n"], gold=[], out_of_corpus=True),
-        rec("f")]                                                    # not a retrieval record
+        rec("f"),                                                    # not a retrieval record
+        rec("g", "router_cases", route="docs", retrieved=["n"], cited=["n"]),         # no gold, not scored
+        rec("h", "docs", route="sql", retrieved=["g"], cited=[], gold=["g"], gold_extra=[])]       # misrouted
     strict, wide = m.context_coverage(records, include_extra=False), m.context_coverage(records)
-    assert (strict["in_corpus"], strict["in_corpus_with_gold"], wide["in_corpus_with_gold"]) == (3, 1, 2)
-    assert (strict["gold_in_context"], wide["gold_in_context"], wide["retrieved"]) == (1, 3, 4)
+    assert (strict["in_corpus"], strict["in_corpus_with_gold"], wide["in_corpus_with_gold"]) == (4, 2, 3)
+    assert (strict["gold_in_context"], wide["gold_in_context"], wide["retrieved"]) == (2, 4, 5)
     assert (wide["cited"], wide["retrieved_when_cited"]) == (1, 3)
     assert (wide["out_of_corpus"], wide["out_of_corpus_empty"]) == (2, 1)
 
@@ -230,6 +232,35 @@ def test_runner_end_to_end(db, tmp_path):
         assert [line for line in text.splitlines() if line.startswith("## ")] == ["## Modelo", "## Agentes", "## RAG"]
     runner.write_summary(summary, meta, runs, rag)
     assert "Exactitud del enrutador: 3/3" in summary.read_text(encoding="utf-8")
+
+
+def test_docs_case_misrouted_to_sql_has_no_citations_or_similarity(db, tmp_path):
+    retriever = build_dense_retriever(RetrievalConfig(CORPUS, tmp_path / "cache", k=3, min_score=0.2), HashEmbedder())
+    question = {"id": "d1", "question": "plazo para reclamar ante el Tribunal de Cuentas Imaginario",
+                "gold": ["Norma Ficticia 100|Artículo 2"]}
+    policy = load_policy(ROOT / "configs/domain/chilecompra.yaml")
+    llm = runner.RecordingLLM(FakeLLM(['{"route": "sql"}', "SELECT COUNT(*) AS n FROM oc_lineas", "Hay 3 líneas."]))
+    pipe = Text2SQLPipeline(llm, policy, db, "system", 3, retriever=retriever)
+    case = {"id": "d1", "group": "docs", "question": question["question"], "expect": ["docs"]}
+
+    record, _ = runner.run_case(pipe, llm, case, {}, [question], runner.article_texts(CORPUS))
+
+    assert (record["route"], record["status"], record["gold_hit"]) == ("sql", "ok", False)
+    assert record["retrieved"] and record["cited"] is None
+    assert record["similarity"] is None and record["similarity_control"] is None
+
+
+def test_dialogues_omit_generator_replies_after_an_execution_error(tmp_path):
+    trace = [step("Generador SQL", attempt=1), step("Ejecutor", "error", 1), step("Generador SQL", attempt=2)]
+    replies = [("router", "r"), ("sql_generator", "SELECT first"), ("sql_generator", "NO_SQL: Juan Perez")]
+    path = tmp_path / "dialogues.md"
+    case = {"id": "s1", "group": "sql_answerable", "question": "q"}
+
+    runner.write_dialogues([(case, rec("s1", trace=trace), replies)], 1, path)
+
+    text = path.read_text(encoding="utf-8")
+    assert "SELECT first" in text and "Juan Perez" not in text
+    assert "Respuesta 2 del generador:" in text and runner.REDACTED_REPLY in text
 
 
 def test_failed_model_call_is_recorded_without_stale_usage():
