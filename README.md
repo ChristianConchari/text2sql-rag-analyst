@@ -2,9 +2,26 @@
 
 Final project for *Procesamiento de Lenguaje Natural III* (Master of AI, FIUBA / UBA). A conversational analyst over Chilean public procurement data with two tools behind a router: SQL written by one agent and verified by a second, and retrieval over the procurement law and its regulation (answers cite the article).
 
-The architecture diagram is in `docs/arquitectura.html`. Scope, evaluation design and measurements are documented by the project authors outside this repository.
+- **Technical report (PDF):** [docs/informe_tecnico.pdf](docs/informe_tecnico.pdf)
+- **Interactive architecture diagram:** [docs/arquitectura.html](docs/arquitectura.html)
+
+![Demo: SQL generator-verifier loop, verified law citations, and refusal guardrail](docs/assets/demo.gif)
 
 **Status:** preproduction, course handoff. The router, the SQL route (generator⇄verifier loop, output guardrail, composer), the document route (dense retrieval with bge-m3, answers with verified article citations), the FastAPI service with its audit log and the web UI are built; the tests run them against a fake LLM. Both routes have been measured with the real model (`qwen2.5-coder:14b` on Ollama, 8k context). Last committed full run (`eval/results/consigna_summary_20261126-233236_db13157.md`): router 97/97 on the cases with an expected route; SQL execution accuracy 21/40 strict, 23/40 lenient; 23/25 in-corpus document questions answered with citations, 22/25 citing a gold article; the 5 out-of-corpus questions took the expected route (4 `out_of_scope`, 1 `sql`). A value lookup gives the generator the real spelling of the entities a question names, and the verifier rejects aggregates of order-level amounts over lines. There is no mixed route yet (figures + legal text in one question): the router sends each question to one tool. Harmless questions outside the domain (other laws, other countries, general knowledge) take the `out_of_scope` route and get a fixed scope message without any tool; only unsafe requests are refused.
+
+## Architecture
+
+![System architecture](docs/assets/arquitectura.png)
+
+## Evaluation & performance
+
+Incremental ablation on the SQL route ($n = 40$ answerable questions, `qwen2.5-coder:14b-8k`):
+
+![SQL route ablation](docs/assets/ablacion-sql.png)
+
+Latency optimizations measured on an RTX 4070 SUPER (12 GB) — prefix caching on the SQL agent and moving `bge-m3` to CPU so 100 % of the LLM layers stay in VRAM:
+
+![Latency optimizations](docs/assets/latencia-optimizacion.png)
 
 ## Quick start (fresh clone)
 
@@ -94,6 +111,16 @@ same origin (no CORS). For development, run the API and `cd frontend && npm star
 proxied to port 8000). The frontend types come from `docs/openapi.json` (`uv run python scripts/export_openapi.py`,
 or `npm run gen:api` in `frontend/`); a pytest fails if that file is out of date. See `frontend/README.md`.
 
+| Landing view | SQL route + generator⇄verifier trace |
+|---|---|
+| ![Landing view](docs/assets/ui-inicio.png) | ![SQL route with grain verifier trace](docs/assets/ui-sql-trace.png) |
+| **Document route + verified article citation** | **Refusal guardrail on unsafe request** |
+| ![Document route with verified citations](docs/assets/ui-docs-citas.png) | ![Refusal guardrail](docs/assets/ui-refuse.png) |
+
+FastAPI Swagger UI (`GET /api/health` and live `POST /api/ask` response with agent trace):
+
+![FastAPI Swagger UI](docs/assets/swagger-api.png)
+
 A database loaded before `es_persona_natural` existed is upgraded in place by running `load_data.py` once more
 (or by `ensure_derived_columns`). Without that column the output guardrail masks every `NombreProveedor`.
 
@@ -166,7 +193,8 @@ Other source: monthly Compra Ágil quotations at `https://transparenciachc.blob.
 | `scripts/gate.sh`, `scripts/export_openapi.py` | repo gate; writes `docs/openapi.json` |
 | `configs/domain/chilecompra.yaml`, `domains/chilecompra/glossary.yaml` | domain policy (tables, limits, blocked columns) and column glossary with evidence status |
 | `eval/attack_cases.yaml`, `tests/unit/` | attack cases for the verifier and the pytest suite |
-| `docs/arquitectura.html` | architecture diagram page |
+| `docs/informe_tecnico.pdf` | technical report (architecture, ablation, security, latency, results) |
+| `docs/assets/`, `docs/arquitectura.html` | README/report visual assets (demo GIF, screenshots, plots) and interactive architecture page |
 | `src/rag/retrievers/value_index.py` | value lookup: distinct values of the columns in `value_lookup` (domain config), matched to the question's words without accents or case; generic words only break ties; natural persons' names are never indexed |
 | `src/rag/retrievers/` | `Retriever` interface, dense bge-m3 retriever (grouped by article, similarity threshold), embedding cache keyed by text hash + model, `HashEmbedder` for tests |
 | `src/rag/citations.py`, `src/rag/prompts/doc_prompt.py` | citation format `[Ley 19.886 art. 7]` and the answer prompt (fragments as DATA between delimiters) |
