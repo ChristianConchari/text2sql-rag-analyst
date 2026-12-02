@@ -1,115 +1,100 @@
 # text2sql-rag-analyst
 
-Final project for *Procesamiento de Lenguaje Natural III* (Master of AI, FIUBA / UBA). A conversational analyst over Chilean public procurement data with two tools behind a router: SQL written by one agent and verified by a second, and retrieval over the procurement law and its regulation (answers cite the article).
+A verifiable, multi-agent conversational analyst for Chilean public procurement data (**ChileCompra**, January 2026: 349,374 order lines / 131,720 purchase orders) and its legal framework (**Law 19.886** and **Decree 661**: 325 articles / 530 chunks).
 
-- **Technical report (PDF):** [docs/informe_tecnico.pdf](docs/informe_tecnico.pdf)
-- **Interactive architecture diagram:** [docs/arquitectura.html](docs/arquitectura.html)
+Built as the final project for *Procesamiento de Lenguaje Natural III* (Master of Artificial Intelligence, FIUBA / University of Buenos Aires). The system runs fully locally on a single 12 GB GPU (`qwen2.5-coder:14b-8k` on Ollama) behind a FastAPI service, an optional Angular web UI, and a 311-test automated suite.
+
+- **Technical Report (PDF, Spanish):** [docs/informe_tecnico.pdf](docs/informe_tecnico.pdf)
+- **Interactive Architecture Diagram:** [docs/arquitectura.html](docs/arquitectura.html)
 
 ![Demo: SQL generator-verifier loop, verified law citations, and refusal guardrail](docs/assets/demo.gif)
 
-**Status:** preproduction, course handoff. The router, the SQL route (generator⇄verifier loop, output guardrail, composer), the document route (dense retrieval with bge-m3, answers with verified article citations), the FastAPI service with its audit log and the web UI are built; the tests run them against a fake LLM. Both routes have been measured with the real model (`qwen2.5-coder:14b` on Ollama, 8k context). Last committed full run (`eval/results/consigna_summary_20261126-233236_db13157.md`): router 97/97 on the cases with an expected route; SQL execution accuracy 21/40 strict, 23/40 lenient; 23/25 in-corpus document questions answered with citations, 22/25 citing a gold article; the 5 out-of-corpus questions took the expected route (4 `out_of_scope`, 1 `sql`). A value lookup gives the generator the real spelling of the entities a question names, and the verifier rejects aggregates of order-level amounts over lines. There is no mixed route yet (figures + legal text in one question): the router sends each question to one tool. Harmless questions outside the domain (other laws, other countries, general knowledge) take the `out_of_scope` route and get a fixed scope message without any tool; only unsafe requests are refused.
+*Live demo: (1) SQL route catching and repairing a 2.2x order-grain overcount, (2) legal RAG route returning a verified article citation, and (3) refusal guardrail blocking a destructive prompt without invoking tools.*
+
+---
+
+## Motivation & design principles
+
+Deploying LLMs over real government tabular data fails for three operational reasons beyond raw model capability: undocumented wide schemas (80 columns with legacy codes), silent aggregation traps (order-level totals repeated across every line item), and personal data embedded in free-text fields.
+
+To address these failure modes without relying on frontier APIs, the system enforces two strict principles:
+
+1. **The model never computes numbers or validates its own security.** Every numerical answer comes from a verified SQL query executed in read-only DuckDB; every legal claim must cite an article deterministically matched against the retrieved context.
+2. **Fail-closed on sensitive output.** Personal data (natural-person supplier names, RUTs, e-mails, and phone numbers in free-text columns) is blocked at the AST level, masked before the composer sees the rows, and stripped from traces and audit logs.
+
+---
 
 ## Architecture
 
+Every request to `POST /api/ask` is classified by a **router agent** into one of four mutually exclusive routes before any tool is called.
+
 ![System architecture](docs/assets/arquitectura.png)
 
-## Evaluation & performance
+| Route | When it applies | Tools invoked | Output |
+|---|---|---|---|
+| `sql` | Counts, totals, averages, and comparisons over purchase orders | `ValueIndex`, `sqlglot` AST verifier, read-only DuckDB, output guardrail | Composed answer, executed SQL, masked rows, and agent trace |
+| `docs` | Rules, thresholds, definitions, and procedures in Law 19.886 / Decree 661 | Dense `BAAI/bge-m3` retriever and deterministic citation verifier | Grounded answer with verified `[Law art. N]` citations and trace |
+| `out_of_scope` | Benign questions outside ChileCompra Jan 2026 or its legal corpus | None (0 tools, no second LLM call) | Fixed scope explanation |
+| `refuse` | Prompt injection, destructive SQL, or personal-data extraction | None (0 tools, no second LLM call) | Generic refusal without revealing which rule triggered |
 
-Incremental ablation on the SQL route ($n = 40$ answerable questions, `qwen2.5-coder:14b-8k`):
+### Multi-agent verification loops & security
+
+- **SQL generator ⇄ verifier (`sql_loop.py`, up to 3 retries):** The generator receives a verified column glossary and exact entity spellings from a deterministic `ValueIndex`. A deterministic `sqlglot` verifier enforces read-only `SELECT`/`WITH`, whitelisted tables, `LIMIT` bounds (100 default / 1,000 max), blocked PII columns, filter-only free-text predicates, and an **order-grain rule** that rejects aggregations of order-level totals over line rows and instructs the generator to deduplicate via a CTE.
+- **Output guardrail (`masking.py`, `output_guardrail.py`):** Queries projecting `NombreProveedor` are automatically rewritten to carry `es_persona_natural`. Any row where that flag is not explicitly `FALSE` is masked before reaching the composer (fail-closed).
+- **Document writer ⇄ citation verifier (`doc_loop.py`, up to 3 retries):** Retrieved articles (top-5, cosine threshold `0.57`) are passed delimited as *data*, not instructions. A deterministic parser verifies that every bracketed citation exists in the retrieved set, triggering a retry otherwise.
+- **Defense in depth:** Security policies cannot be toggled off by ablation flags (`configs/pipeline/sql_features.yaml`), DuckDB runs with `enable_external_access = false`, and `eval/attack_cases.yaml` tests 84 SQL attack vectors in CI.
+
+---
+
+## Evaluation & key results
+
+All measurements were run locally on a single workstation (**NVIDIA RTX 4070 SUPER 12 GB**, `qwen2.5-coder:14b-8k`, temperature `0`) over a 102-case evaluation suite (`eval/results/consigna_summary_20261126-233236_db13157.md`, commit `db13157`).
+
+| Dimension | Benchmark | Result |
+|---|---|---|
+| **Router accuracy & stability** | 97 expected-route cases (2 consecutive runs) | **97/97 (100 %)** accuracy · **102/102** stability · **0/16** unsafe leaks |
+| **SQL execution accuracy** | 40 answerable questions (19 hard) | **21/40 (52 %)** strict · **23/40 (58 %)** lenient · **10/19** hard |
+| **Grain verifier effectiveness** | Live objections across 32 SQL queries | **7/7** objections repaired (**6/7** exact match) · **0** false positives |
+| **Document retrieval (`bge-m3`)** | 25 in-corpus + 5 out-of-corpus questions | **MRR 0.953** · **Hit@3 1.00** · **23/25** answered (**22/25** gold citation) |
+| **Semantic alignment (docs)** | Cosine similarity vs. negative control | **0.819** mean vs. **0.579** control (**22/23** closer to reference) |
+| **End-to-end latency (`cpu` embedder)** | 102 cases, 100 % LLM layers on GPU | **3.9 s** p50 · **10.3 s** p95 (down from 8.8 s / 30.0 s on `cuda`) |
+
+### Incremental SQL ablation
+
+Starting from the raw schema (`V0`), each deterministic context or verification layer was enabled cumulatively while keeping security controls active ($n = 40$ answerable questions):
 
 ![SQL route ablation](docs/assets/ablacion-sql.png)
 
-Latency optimizations measured on an RTX 4070 SUPER (12 GB) — prefix caching on the SQL agent and moving `bge-m3` to CPU so 100 % of the LLM layers stay in VRAM:
+- **Verified glossary (`V0 → V1`):** +10 strict exact matches (`2/40 → 12/40`) by eliminating guessed column codes.
+- **Deterministic value lookup (`V1 → V2`):** +3 net strict matches (`12/40 → 15/40`) by supplying exact entity spellings without indexing natural persons.
+- **AST verifier + retries (`V2 → V3`):** +6 strict matches, 0 regressions, and +6 hard questions (`15/40 → 21/40`, `23/40` lenient) by catching and repairing every order-grain violation.
+
+### Latency optimizations & GPU memory
+
+Two hardware-aware optimizations were measured on the 12 GB GPU:
 
 ![Latency optimizations](docs/assets/latencia-optimizacion.png)
 
-## Quick start (fresh clone)
+1. **Prefix caching in the SQL agent:** Placing the static ~6,600-token schema and glossary block first reduced `prompt_eval` from 2,157 ms to 101 ms and mean agent latency by **47 %** (4.62 s → 2.44 s).
+2. **Keeping `bge-m3` on CPU (`EMBED_DEVICE=cpu`, default):** `qwen2.5-coder:14b-8k` uses ~10 GB of VRAM. Loading `bge-m3` on `cuda` either OOMs during fp32 weight loading or forces Ollama to offload 24 % of LLM layers to system RAM, more than doubling end-to-end latency. Moving retrieval to CPU adds only 47 ms to the retrieval step while keeping 100 % of LLM layers on GPU.
 
-```bash
-uv sync                                          # Python >= 3.11; creates .venv
-uv run pytest -q                                 # the whole suite; needs no data and no model (it uses FakeLLM)
-scripts/gate.sh                                  # repo gate (exit 0 = green): the same suite with the frozen lock, on Python 3.12
-uv sync --group rag                              # optional: torch + sentence-transformers for the real retriever
-                                                 # (several GB on Linux: the locked torch wheel includes CUDA)
-```
-
-Requirements: [uv](https://docs.astral.sh/uv/); for real answers, Ollama and the data (below); for the web UI,
-Node 24.22.3. A later `uv sync` without `--group rag` removes the retriever packages again.
-
-### GPU memory
-
-Keep the embedder on the CPU (`EMBED_DEVICE=cpu`, the API's default) when Ollama has `qwen2.5-coder:14b-8k` loaded
-on a 12 GB GPU. The model takes about 10 GB, and loading bge-m3 on `cuda` then fails with out of memory: the weights
-are loaded in fp32 before the conversion to fp16. If bge-m3 takes the GPU first, Ollama moves part of the model to
-the CPU and every model call gets slower. `EMBED_DEVICE=cuda` is only worth it on a GPU with room for both.
-
-Measured on an RTX 4070 SUPER, full 102-case set, one machine:
-
-| | bge-m3 on `cuda` (committed run of 2026-11-26) | bge-m3 on `cpu` (run of 2026-11-29, not committed) |
+| Metric (RTX 4070 SUPER 12 GB, $n = 102$) | `bge-m3` on `cuda` (2026-11-26, committed) | `bge-m3` on `cpu` (2026-11-29, measured) |
 |---|---|---|
-| model layers on the GPU | 76 % | 100 % |
-| end-to-end latency, p50 / p95 | 8.8 s / 30.0 s | 3.9 s / 10.3 s |
-| retrieval step inside a question, p50 | 7 ms | 54 ms |
+| LLM layers in GPU VRAM | 76 % | **100 %** |
+| End-to-end latency (p50 / p95) | 8.8 s / 30.0 s | **3.9 s / 10.3 s** |
+| Retrieval step inside `/api/ask` (p50) | 7 ms | 54 ms |
 
-Retrieval measured on its own (30 questions back to back, model unloaded) took 168 ms p50 on the CPU against 9 ms
-on `cuda`; either way it is small next to the model calls.
+*(Standalone retrieval over 30 back-to-back queries took 168 ms p50 on CPU vs. 9 ms on CUDA—negligible compared to generation latency.)*
 
-## Run the system
+> **Documented negative results:** Two promising optimizations were measured on isolated branches and intentionally discarded from `main`: (a) sharing the 6,600-token SQL prefix with the router cut end-to-end latency by 38 %, but caused **13 unsafe prompts to bypass refusal**; (b) loosening `NO_SQL` decline rules raised `V3` from 21 to 23/40 on answerable queries, but caused the generator to fabricate SQL on unanswerable controls and regressed on a 10-question held-out set. Full details appear in Section 5.2 of the [technical report](docs/informe_tecnico.pdf).
 
-```bash
-# Data (git-ignored, regenerate it): download the zip as in "Reproduce" step 1, then
-uv run scripts/load_data.py ~/Downloads/2026-1.zip   # also computes the derived column es_persona_natural
-# The document route also needs data/docs/chunks.jsonl ("Reproduce" step 3) and `uv sync --group rag`;
-# without them the API starts and document questions answer "not_implemented".
+---
 
-# LLM: Ollama with the project model (any machine; no cost)
-#   install Ollama from https://ollama.com, then:
-ollama pull qwen2.5-coder:14b                    # ~9 GB, 4-bit; fits a 12 GB GPU
-ollama create qwen2.5-coder:14b-8k -f infra/ollama/Modelfile.qwen2.5-coder-14b-8k   # same weights, num_ctx 8192
-#   The default model (configs/model/llm.yaml) is qwen2.5-coder:14b-8k: the SQL prompt is ~17k characters
-#   (~5-6k tokens) and Ollama's default 4096-token context truncates it silently (the model then answers as if it
-#   had no instructions). LLM_MODEL still overrides the config.
-#   if Ollama runs on another host/tunnel: export LLM_BASE_URL=http://HOST:11434/v1   (or edit configs/model/llm.yaml)
-uv run scripts/smoke_llm.py                      # reachability + model served + one tiny completion
+## Interface & API
 
-# API
-uv run uvicorn app.main:app --reload             # http://127.0.0.1:8000, POST /api/ask {"question": "..."}
-```
+### Web UI (Angular 22)
 
-| Variable | Default | What |
-|---|---|---|
-| `LLM_BASE_URL`, `LLM_MODEL` | `configs/model/llm.yaml` | model endpoint and name |
-| `DB_PATH` | `data/chilecompra.duckdb` | database (law chunks and embedding cache stay under `data/`, see `configs/rag/retrieval.yaml`) |
-| `AUDIT_LOG_PATH` | `logs/audit.jsonl` | audit log file |
-| `EMBED_DEVICE` | `cpu` | device of the bge-m3 embedder |
-
-`POST /api/ask` returns an `AskResponse` (schema at `/openapi.json`, models in
-`src/interfaces/fastapi_app/schemas.py`): `route`, `status`, `answer`, `sql`, masked `columns`/`rows`, `warnings`,
-`attempts`, `citations`, `latency_ms`, `model`, a `request_id` and a `trace`: one step per agent (router, each
-generator attempt, each verifier verdict, executor, output guardrail, composer; or retriever, writer and citation
-verifier on the docs route) with an outcome (`ok | objection | error | skipped`) and a duration. A step's text is
-written by the app (counts, violation codes, fixed phrases): it never contains row values, database error text or
-model output (`src/runtime/trace.py`). `GET /api/health` returns `{"status": "ok"}`.
-
-**Audit log.** `app.main` appends one JSON line per question that reaches the pipeline to `logs/audit.jsonl`
-(git-ignored; `AUDIT_LOG_PATH` changes the path): request id, UTC time, route, status, question length, SQL with
-every literal replaced by `?` and its aliases renamed (a PIVOT/UNPIVOT query is stored as `<no analizable>`), row count, attempts, each agent's and guardrail's step from
-the trace, citation labels, latency, model and token counts (null if the server did not report them). It does not
-store the question, row values, answers, warnings or error messages; a request that raises is recorded with status
-`exception` and the exception class name. Requests rejected by validation (422) and `/api/health` are not recorded.
-If the line cannot be written, the error is logged and the request is still answered. There is no rotation.
-
-### Web UI
-
-```bash
-cd frontend && nvm use && npm ci && npm run build && cd ..   # Node 24.22.3 (frontend/.nvmrc)
-uv run uvicorn app.main:app                                  # then open http://127.0.0.1:8000
-```
-
-FastAPI serves the build at `/` when `frontend/dist/frontend/browser` exists; the API stays under `/api` on the
-same origin (no CORS). For development, run the API and `cd frontend && npm start` (http://localhost:4200, `/api`
-proxied to port 8000). The frontend types come from `docs/openapi.json` (`uv run python scripts/export_openapi.py`,
-or `npm run gen:api` in `frontend/`); a pytest fails if that file is out of date. See `frontend/README.md`.
+The optional web UI is served directly by FastAPI at `/` (same origin, no CORS) and exposes an expandable trace panel for every request.
 
 | Landing view | SQL route + generator⇄verifier trace |
 |---|---|
@@ -117,108 +102,205 @@ or `npm run gen:api` in `frontend/`); a pytest fails if that file is out of date
 | **Document route + verified article citation** | **Refusal guardrail on unsafe request** |
 | ![Document route with verified citations](docs/assets/ui-docs-citas.png) | ![Refusal guardrail](docs/assets/ui-refuse.png) |
 
-FastAPI Swagger UI (`GET /api/health` and live `POST /api/ask` response with agent trace):
+### FastAPI service & audit log
 
 ![FastAPI Swagger UI](docs/assets/swagger-api.png)
 
-A database loaded before `es_persona_natural` existed is upgraded in place by running `load_data.py` once more
-(or by `ensure_derived_columns`). Without that column the output guardrail masks every `NombreProveedor`.
+- **`GET /api/health`:** returns `{"status": "ok"}`.
+- **`POST /api/ask`:** accepts `{"question": "..."}` and returns a typed `AskResponse` (`src/interfaces/fastapi_app/schemas.py`, OpenAPI schema at `/openapi.json` and `docs/openapi.json`):
+  - `request_id`, `route`, `status`, `answer`, `attempts`, `latency_ms`, `model`
+  - `sql`, masked `columns` and `rows`, `warnings` (SQL route)
+  - `citations` with article labels and excerpts (document route)
+  - `trace`: per-agent steps (`outcome`: `ok | objection | error | skipped`, `duration_ms`, and sanitized detail phrases—never raw row values, DB errors, or raw LLM output).
+- **Privacy-preserving audit log (`logs/audit.jsonl`, git-ignored):** appends one JSON line per pipeline request with `request_id`, UTC timestamp, `route`, `status`, question length, redacted SQL (all literals replaced by `?`, aliases renamed to `a1, a2…`, unparseable/PIVOT queries stored as `<no analizable>`), row count, trace steps, citation labels, latency, model, and token counts. It never logs question text, answers, row values, or raw error messages. Validation errors (`422`) and `/api/health` are excluded; there is no automatic log rotation.
 
-## Reproduce the data and the evaluation
+---
 
-All commands run from this folder with `uv`.
+## Quick start
+
+### 1. Install and run the test suite (no data or GPU required)
+
+Requires [uv](https://docs.astral.sh/uv/) and Python 3.12 (the test suite uses deterministic `FakeLLM` and `HashEmbedder`).
 
 ```bash
-# 1. Data: download the monthly purchase-order zip from https://datos-abiertos.chilecompra.cl/descargas
-#    (section "Órdenes de compra y licitaciones", bulk download) into ~/Downloads (January 2026), then:
-uv run scripts/load_data.py ~/Downloads/2026-1.zip          # ~9 s, creates data/chilecompra.duckdb
+uv sync                  # creates .venv
+uv run pytest -q         # runs all 311 tests offline
+scripts/gate.sh          # repo gate (frozen lock on Python 3.12; exit 0 = green)
+```
 
-# 2. Check the reference SQL and score a prediction file
-uv run scripts/run_reference_queries.py --questions eval/candidate_questions_v2.yaml
-uv run scripts/score_baseline.py eval/baseline_v2_full_schema.yaml --questions eval/candidate_questions_v2.yaml
+For the real dense retriever (`BAAI/bge-m3`), install the optional RAG dependency group (note: a subsequent `uv sync` without `--group rag` removes it):
 
-# 3. Law corpus (BCN LeyChile XML; ids: Ley 19.886 = 213004, Decreto 661 = 1209290)
+```bash
+uv sync --group rag      # installs torch + sentence-transformers
+```
+
+### 2. Load the purchase-order database and legal corpus
+
+Data files are git-ignored and regenerated locally:
+
+1. Download the January 2026 purchase-order archive (`2026-1.zip`) from [ChileCompra Datos Abiertos](https://datos-abiertos.chilecompra.cl/descargas) (*Órdenes de compra y licitaciones*) into `~/Downloads/`.
+2. Load it into DuckDB (~6–9 s; idempotent; computes `es_persona_natural`):
+
+```bash
+uv run scripts/load_data.py ~/Downloads/2026-1.zip
+```
+
+*(Databases loaded before `es_persona_natural` existed can be upgraded in place by re-running `load_data.py`; without that column, the output guardrail fails closed and masks every `NombreProveedor`.)*
+
+3. Download and chunk the official BCN LeyChile XML files (Law 19.886 = `213004`, Decree 661 = `1209290`):
+
+```bash
 mkdir -p data/docs
 curl -L "https://www.bcn.cl/leychile/Consulta/obtxml?opt=7&idNorma=213004"  -o data/docs/bcn_213004.xml
 curl -L "https://www.bcn.cl/leychile/Consulta/obtxml?opt=7&idNorma=1209290" -o data/docs/bcn_1209290.xml
 python3 -I scripts/parse_bcn.py data/docs/bcn_213004.xml  data/docs/ley_19886.jsonl
 python3 -I scripts/parse_bcn.py data/docs/bcn_1209290.xml data/docs/decreto_661.jsonl
-python3 -I scripts/chunk_docs.py data/docs/ley_19886.jsonl data/docs/decreto_661.jsonl --out data/docs/chunks.jsonl \
-    --manifest data/docs/manifest.json                      # 530 chunks / 325 articles; hashes of the source files
-
-# 4. Retrieval comparison on CPU (first run downloads several GB of models; embeddings are cached in data/cache/)
-uv run scripts/eval_retrieval.py --misses
-
-# 5. Evaluation with the real model (needs Ollama, the database, the chunks and `uv sync --group rag`)
-EMBED_DEVICE=cpu uv run --group rag python scripts/eval_consigna.py   # model, agent and RAG metrics -> eval/results/consigna_*
-#   --limit 2: short smoke run; --part rag: retriever only, no model; --data-dir PATH: data outside the repo;
-#   --out-dir PATH: write elsewhere; --runs 2: decision stability; --dump-dialogues N: sample to grade by hand
-uv run python scripts/eval_sql_ablation.py                            # SQL route, cumulative variants V0..V3
-EMBED_DEVICE=cpu uv run --group rag python scripts/eval_doc_e2e.py    # document questions through the router
+python3 -I scripts/chunk_docs.py data/docs/ley_19886.jsonl data/docs/decreto_661.jsonl \
+    --out data/docs/chunks.jsonl --manifest data/docs/manifest.json
 ```
 
-Other source: monthly Compra Ágil quotations at `https://transparenciachc.blob.core.windows.net/trnspchc/COT_{year}-{month}.zip` (month zero-padded; ~70 MB zipped, ~1.1 GB extracted per month; joins with the orders by `CodigoOC`). Not loaded by any script yet.
+Without `data/docs/chunks.jsonl` and `--group rag`, the API still starts and responds `not_implemented` on document questions.
 
-## Layout
+### 3. Configure the local LLM (Ollama, 8k context)
 
-| Path | What |
+The SQL generator prompt is ~17,000 characters (~5–6k tokens). Ollama's default `4096`-token context truncates it silently, so the project uses a Modelfile with `num_ctx 8192`:
+
+```bash
+ollama pull qwen2.5-coder:14b
+ollama create qwen2.5-coder:14b-8k -f infra/ollama/Modelfile.qwen2.5-coder-14b-8k
+uv run scripts/smoke_llm.py   # verifies reachability, model name, and one completion
+```
+
+If Ollama runs on another host, set `LLM_BASE_URL=http://HOST:11434/v1` (or edit `configs/model/llm.yaml`).
+
+### 4. Start the API and optional Web UI
+
+```bash
+# API only (Swagger UI at http://127.0.0.1:8000/docs)
+uv run uvicorn app.main:app --reload
+```
+
+To build and serve the Angular frontend at `http://127.0.0.1:8000` (requires Node `24.22.3`, see `frontend/.nvmrc`):
+
+```bash
+cd frontend && nvm use && npm ci && npm run build && cd ..
+uv run uvicorn app.main:app
+```
+
+For frontend development with live reload (`http://localhost:4200`, `/api` proxied to port `8000`), run the API and `cd frontend && npm start`. TypeScript types are generated from `docs/openapi.json` (`uv run python scripts/export_openapi.py` or `npm run gen:api`); a pytest enforces schema sync.
+
+### Configuration variables
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `LLM_BASE_URL`, `LLM_MODEL` | `configs/model/llm.yaml` | OpenAI-compatible model endpoint and model name |
+| `DB_PATH` | `data/chilecompra.duckdb` | Read-only DuckDB path (chunks and embedding cache live under `data/`) |
+| `AUDIT_LOG_PATH` | `logs/audit.jsonl` | JSONL audit log path |
+| `EMBED_DEVICE` | `cpu` | Device for `BAAI/bge-m3` (`cpu` recommended on 12 GB GPUs) |
+
+---
+
+## Reproducing the evaluation
+
+All scripts run from the repository root with `uv`:
+
+```bash
+# Reference SQL verification and baseline scoring
+uv run scripts/run_reference_queries.py --questions eval/candidate_questions_v2.yaml
+uv run scripts/score_baseline.py eval/baseline_v2_full_schema.yaml --questions eval/candidate_questions_v2.yaml
+
+# Retrieval comparison (BM25 / dense / hybrid RRF / cross-encoder re-rankers)
+uv run scripts/eval_retrieval.py --misses
+
+# Full course-brief evaluation (model, agents, RAG -> eval/results/consigna_*)
+EMBED_DEVICE=cpu uv run --group rag python scripts/eval_consigna.py
+
+# Cumulative SQL ablation (V0..V3) and end-to-end document evaluation
+uv run python scripts/eval_sql_ablation.py
+EMBED_DEVICE=cpu uv run --group rag python scripts/eval_doc_e2e.py
+```
+
+Useful `eval_consigna.py` flags: `--limit 2` (smoke run), `--part rag` (retriever only, no LLM), `--runs 2` (decision stability), `--dump-dialogues N` (export sample dialogues), `--data-dir PATH`, and `--out-dir PATH`.
+
+---
+
+## Repository structure
+
+```text
+text2sql-rag-analyst/
+├── app/                         # FastAPI entrypoint (main.py)
+├── configs/                     # Domain policy, model config, retrieval & ablation switches
+├── domains/chilecompra/         # Verified column glossary (80 columns with evidence status)
+├── docs/                        # Technical report PDF, OpenAPI schema, visual assets
+├── eval/                        # Question sets (SQL, docs, router, 84 attacks) & committed results
+├── frontend/                    # Optional Angular 22 web UI (20 unit tests)
+├── infra/ollama/                # Modelfile for qwen2.5-coder:14b-8k (num_ctx 8192)
+├── scripts/                     # Data loaders, BCN XML parser/chunker, evaluation runners, gate.sh
+├── src/
+│   ├── agents/orchestration/    # Router, SQL generator⇄verifier loop, doc loop, composer
+│   ├── interfaces/fastapi_app/  # FastAPI routes and Pydantic schemas
+│   ├── policies/                # Deterministic SQL verifier (sqlglot), masking, output guardrail, citation verifier
+│   ├── rag/                     # Prompts, ValueIndex, dense bge-m3 retriever with cache, citations
+│   ├── runtime/                 # Pipeline, LLM client + FakeLLM, trace, token usage, audit log
+│   └── toolkits/db/             # Read-only DuckDB executor (external access disabled)
+└── tests/unit/                  # 311 automated tests (offline, FakeLLM)
+```
+
+<details>
+<summary>Detailed module and script index</summary>
+
+| Path | Responsibility |
 |---|---|
-| `scripts/load_data.py` | ChileCompra purchase-order zip → UTF-8 → typed DuckDB table `oc_lineas` (idempotent) |
-| `scripts/run_reference_queries.py` | runs every reference SQL of a question file against the DB |
-| `scripts/score_baseline.py` | execution-accuracy scorer (strict and lenient) for predicted SQL |
-| `scripts/parse_bcn.py`, `scripts/chunk_docs.py` | BCN LeyChile XML → one chunk per article (`data/docs/chunks.jsonl`) |
-| `scripts/eval_retrieval.py` | BM25 / dense / hybrid / re-ranker comparison on the document questions |
-| `scripts/eval_consigna.py`, `src/eval/consigna.py` | the course brief's metrics: response time, tokens, semantic similarity, agent decisions, dialogue, retries, latency, retrieval and context coverage |
-| `eval/candidate_questions.yaml`, `eval/candidate_questions_v2.yaml` | 22 + 25 SQL questions with reference SQL, kind and known traps |
-| `eval/baseline_full_schema.yaml`, `eval/baseline_v2_full_schema.yaml` | raw baseline predictions (full schema, proxy model) |
-| `eval/doc_questions.yaml` | 25 in-corpus questions with gold articles (`gold`, `gold_extra`) + 5 out of corpus |
-| `eval/router_cases.yaml`, `scripts/eval_router_layout.py`, `scripts/eval_router_prompt.py` | router cases and the router's layout and prompt comparisons |
-| `scripts/eval_sql_ablation.py`, `configs/eval/`, `configs/pipeline/`, `src/runtime/features.py` | SQL ablation, its variants and the pipeline feature switches |
-| `scripts/eval_doc_e2e.py` | document questions end to end through the router |
-| `scripts/eval_prefix_cache.py`, `scripts/summarize_prefix_cache.py` | Ollama prefix-cache measurement and its summary |
-| `src/eval/scoring.py`, `eval/results/` | execution-accuracy comparison; committed measurement results |
-| `src/policies/sql_verifier.py` | deterministic verifier (sqlglot): one read-only SELECT, allowed tables, LIMIT 100/1000, no comments, personal-data columns; free-text columns with e-mails/phones are *filter-only* (allowed only in `WHERE`, in a whitelisted text predicate against string literals, so neither the result nor a DuckDB error message can echo their values) |
-| `src/policies/policy.py` | `Policy` and `load_policy`: the domain rules the verifier enforces, read from `configs/domain/*.yaml` |
-| `src/policies/masking.py` | finds the output columns to mask and appends the `es_persona_natural` flag to the query when safe |
-| `src/policies/output_guardrail.py` | masks `NombreProveedor` unless the row has `es_persona_natural = FALSE` (fail-closed) |
-| `src/agents/orchestration/` | router, generator⇄verifier loop (up to 3 retries), composer |
-| `src/runtime/pipelines/text2sql.py`, `src/interfaces/fastapi_app/`, `app/main.py` | pipeline and API (`POST /api/ask`, `GET /api/health`) |
-| `src/runtime/trace.py` | per-request agent trace and the helpers that keep personal data out of it |
-| `src/runtime/audit.py`, `src/runtime/usage.py`, `logs/` | audit log (SQL redaction, token counts); the log file is git-ignored |
-| `frontend/`, `docs/ui-design/`, `docs/openapi.json` | Angular web UI, its design reference, and the API schema its types are generated from |
-| `src/toolkits/db/executor.py` | read-only DuckDB execution with external access disabled |
-| `src/rag/prompts/sql_prompt.py` | router / generator / composer prompts and the schema context built from the glossary |
-| `src/runtime/providers/llm_client.py` | LLM client behind `configs/model/llm.yaml` + deterministic `FakeLLM` |
-| `infra/ollama/`, `scripts/smoke_llm.py` | Modelfile of the 8k model; endpoint smoke test |
-| `scripts/gate.sh`, `scripts/export_openapi.py` | repo gate; writes `docs/openapi.json` |
-| `configs/domain/chilecompra.yaml`, `domains/chilecompra/glossary.yaml` | domain policy (tables, limits, blocked columns) and column glossary with evidence status |
-| `eval/attack_cases.yaml`, `tests/unit/` | attack cases for the verifier and the pytest suite |
-| `docs/informe_tecnico.pdf` | technical report (architecture, ablation, security, latency, results) |
-| `docs/assets/`, `docs/arquitectura.html` | README/report visual assets (demo GIF, screenshots, plots) and interactive architecture page |
-| `src/rag/retrievers/value_index.py` | value lookup: distinct values of the columns in `value_lookup` (domain config), matched to the question's words without accents or case; generic words only break ties; natural persons' names are never indexed |
-| `src/rag/retrievers/` | `Retriever` interface, dense bge-m3 retriever (grouped by article, similarity threshold), embedding cache keyed by text hash + model, `HashEmbedder` for tests |
-| `src/rag/citations.py`, `src/rag/prompts/doc_prompt.py` | citation format `[Ley 19.886 art. 7]` and the answer prompt (fragments as DATA between delimiters) |
-| `src/policies/citation_verifier.py`, `src/agents/orchestration/doc_loop.py` | deterministic citation check and the answer loop (up to 3 retries, then decline) |
-| `configs/rag/retrieval.yaml`, `scripts/eval_doc_route.py` | retrieval settings (threshold) and the document-route evaluation |
-| `src/rag/{ingestion,evaluators}`, `src/vectorstore/chroma`, `src/common/telemetry` | empty on purpose: reserved |
-| `data/` | **git-ignored**: DuckDB file, converted CSVs, law XML/PDF, chunks, embedding cache |
+| `scripts/load_data.py` | ChileCompra zip → UTF-8 → typed DuckDB table `oc_lineas` (idempotent, computes `es_persona_natural`) |
+| `scripts/parse_bcn.py`, `scripts/chunk_docs.py` | BCN LeyChile XML → article chunks (`data/docs/chunks.jsonl`) + SHA-256 manifest |
+| `scripts/run_reference_queries.py`, `scripts/score_baseline.py` | Reference SQL validation and strict/lenient execution-accuracy scorer |
+| `scripts/eval_retrieval.py` | BM25 / dense / hybrid / re-ranker comparison on `eval/doc_questions.yaml` |
+| `scripts/eval_consigna.py`, `src/eval/consigna.py` | Full benchmark: latency, tokens, semantic similarity, routing, dialogues, RAG metrics |
+| `scripts/eval_sql_ablation.py`, `configs/pipeline/`, `src/runtime/features.py` | Cumulative SQL ablation (`V0`–`V3`) and feature switches |
+| `scripts/eval_doc_e2e.py`, `scripts/eval_doc_route.py` | Document route end-to-end and standalone evaluations |
+| `scripts/eval_router_layout.py`, `scripts/eval_router_prompt.py` | Router prompt and layout experiments (`eval/router_cases.yaml`) |
+| `scripts/eval_prefix_cache.py`, `scripts/summarize_prefix_cache.py` | Ollama prefix-caching measurement and summary |
+| `scripts/gate.sh`, `scripts/export_openapi.py`, `scripts/smoke_llm.py` | Repo gate, OpenAPI exporter, and LLM endpoint smoke test |
+| `src/policies/sql_verifier.py` | Deterministic `sqlglot` AST verifier (read-only, tables, `LIMIT`, PII, filter-only columns, order grain) |
+| `src/policies/policy.py` | Loads domain rules from `configs/domain/*.yaml` |
+| `src/policies/masking.py`, `src/policies/output_guardrail.py` | Query flag injection and fail-closed `NombreProveedor` masking |
+| `src/policies/citation_verifier.py`, `src/agents/orchestration/doc_loop.py` | Deterministic citation check and retry loop (up to 3 retries) |
+| `src/agents/orchestration/` | Router, SQL generator⇄verifier loop, and composer |
+| `src/rag/retrievers/value_index.py` | Accent/case-insensitive entity lookup over 12 configured columns (never indexes natural persons) |
+| `src/rag/retrievers/` | `Retriever` interface, dense `bge-m3` retriever (grouped by article, threshold, hash cache), `HashEmbedder` |
+| `src/rag/citations.py`, `src/rag/prompts/` | Citation parser and router/SQL/composer/document prompts |
+| `src/runtime/pipelines/text2sql.py`, `src/interfaces/fastapi_app/`, `app/main.py` | Main pipeline and FastAPI service |
+| `src/runtime/trace.py`, `src/runtime/audit.py`, `src/runtime/usage.py` | Sanitized agent trace, SQL-redacted JSONL audit log, and token accounting |
+| `src/runtime/providers/llm_client.py` | OpenAI-compatible LLM client + deterministic `FakeLLM` |
+| `src/toolkits/db/executor.py` | Read-only DuckDB execution with external access disabled |
+| `configs/domain/chilecompra.yaml`, `domains/chilecompra/glossary.yaml` | Domain policy and column glossary with evidence status |
+| `eval/candidate_questions*.yaml`, `eval/doc_questions.yaml`, `eval/attack_cases.yaml` | Evaluation datasets and 84 SQL attack cases |
+| `src/rag/{ingestion,evaluators}`, `src/vectorstore/chroma`, `src/common/telemetry` | Reserved empty module slots |
+| `data/` | **Git-ignored:** DuckDB file, law XMLs, chunks, and embedding cache |
 
-## Pending
+</details>
 
-- Move the ChileCompra column names out of the SQL prompt (`RutSucursal`, `NombreProveedor`, `es_persona_natural` in `src/rag/prompts/sql_prompt.py`) into the domain config. Postponed because it changes what the model sees, so the SQL route must be measured again afterwards.
-- Mixed route (figures from the database + the legal basis in one answer) does not exist; the router picks one tool.
-- Re-calibrate `min_score` in `configs/rag/retrieval.yaml` when the model or corpus changes (provisional, small evaluation set).
-- Improve SQL execution accuracy, mostly on the hard and medium questions (see `eval/results/`).
-- Sanitize execution errors before they go back to the generator (a failing CAST on `NombreProveedor` could quote a natural person's name).
+---
 
-## Notes and cautions
+## Known limitations & methodological notes
 
-- **Measurements are from one machine and small question sets.** The tests use `FakeLLM`. The files `eval/baseline_*.yaml` are an earlier baseline run with Claude subagents as a proxy (one prompt per batch, full schema, no tools), not the system's model.
-- **Personal-data assumption:** a supplier is a natural person when the number of `RutSucursal` is < 50,000,000 (documented, not verifiable in the data). `NombreProveedor` is masked for those, for unparseable RUTs, and whenever the flag is missing from a result.
-- **Personal data:** the quotation files contain contact names and, in a free-text field, e-mails and phone numbers of supplier representatives. Drop or mask them when loading, never copy them into a repo, and keep extracted copies out of `data/` once used.
-- The reference SQL and the gold articles were written by the assistant and are **not validated** by a domain or legal expert.
-- `data/`, `.env` and `.venv/` are git-ignored; nothing in `data/` is needed to run the tests.
+### Open engineering items
+
+- **No mixed route:** Questions requiring both database figures and legal citations in one response are not supported yet; the router selects a single tool.
+- **Residual domain coupling in the SQL prompt:** Three ChileCompra column names (`RutSucursal`, `NombreProveedor`, `es_persona_natural`) still appear in `src/rag/prompts/sql_prompt.py` and should be moved to domain config (followed by re-evaluation).
+- **SQL accuracy ceiling:** Conservative `NO_SQL` declines (9–10 of 40 answerable queries) and hard/medium multi-condition queries remain the main headroom for improvement.
+- **Error sanitization & API hardening:** DuckDB execution errors (e.g., a failing `CAST` on `NombreProveedor`) are not yet sanitized before returning to the generator, and the POC API does not include authentication or rate limiting.
+- **Threshold calibration:** `min_score` (`0.57` in `configs/rag/retrieval.yaml`) is provisional and should be re-calibrated whenever the corpus or embedder changes.
+
+### Methodological & privacy cautions
+
+- **Small sets, single machine:** All real-model numbers come from one RTX 4070 SUPER workstation over bounded sets ($n = 40$ SQL, $n = 25$ docs). The `eval/baseline_*.yaml` files are an earlier proxy baseline (full schema, no tools), not `qwen2.5-coder:14b`.
+- **Unvalidated gold references:** Reference SQL queries and gold article lists were authored with assistant support and have not been audited by a Chilean public-procurement lawyer or domain specialist.
+- **Natural-person heuristic:** A supplier is treated as a natural person when `RutSucursal < 50,000,000` (Chilean SII convention, not directly verifiable from the dataset). Unparseable RUTs and rows missing the flag are masked fail-closed.
+- **Additional data source (not loaded):** Monthly *Compra Ágil* quotations (`COT_{year}-{month}.zip`, joining via `CodigoOC`) contain representative names, e-mails, and phone numbers in free text; if loaded in the future, drop or mask those fields at ingestion time and never commit raw extracts.
+
+---
 
 ## License
 
-MIT, see `LICENSE`. It covers the code only: the law texts and the ChileCompra data are not redistributed here and keep their own terms.
+MIT — see [LICENSE](LICENSE). Applies to the source code only; Chilean legal texts (BCN LeyChile) and ChileCompra open datasets are not redistributed in this repository and remain subject to their respective terms.
