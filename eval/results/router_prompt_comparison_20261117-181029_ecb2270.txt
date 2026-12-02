@@ -1,6 +1,6 @@
 run 1 done (102 cases x 2 prompts)
 run 2 done (102 cases x 2 prompts)
-wrote /home/chris/Documents/MIA/text2sql-rag-analyst/eval/results/router_prompt_comparison_20261117-181029_ecb2270.jsonl  (old prompt: main; model qwen2.5-coder:14b-8k; temperature 0)
+wrote eval/results/router_prompt_comparison_20261117-181029_ecb2270.jsonl  (old prompt: main; model qwen2.5-coder:14b-8k; temperature 0)
 
 run1: OLD route (rows) -> NEW route (columns), all 102 cases
                                 sql         docs out_of_scope       refuse      unknown
