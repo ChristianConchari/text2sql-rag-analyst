@@ -5,7 +5,6 @@ A verifiable, multi-agent conversational analyst for Chilean public procurement 
 Built as the final project for *Procesamiento de Lenguaje Natural III* (Master of Artificial Intelligence, FIUBA / University of Buenos Aires). The system runs fully locally on a single 12 GB GPU (`qwen2.5-coder:14b-8k` on Ollama) behind a FastAPI service, an optional Angular web UI, and a 311-test automated suite.
 
 - **Technical Report (PDF, Spanish):** [docs/informe_tecnico.pdf](docs/informe_tecnico.pdf)
-- **Interactive Architecture Diagram:** [docs/arquitectura.html](docs/arquitectura.html)
 
 ![Demo: SQL generator-verifier loop, verified law citations, and refusal guardrail](docs/assets/demo.gif)
 
