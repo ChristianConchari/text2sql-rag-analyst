@@ -28,7 +28,10 @@ Rules (violation code -> why):
   filter_only_predicate              a filter-only column inside WHERE but not in a whitelisted text predicate
                                      against string literals; anything else could echo the value (e.g. a failing
                                      CAST puts the text in DuckDB's error message, which goes back to the LLM)
-  whole_row_reference                `SELECT t FROM tbl t` returns the whole row as a struct, bypassing column checks
+  whole_row_reference                `SELECT t FROM tbl t` or `SELECT main.tbl FROM tbl` returns the whole row as a
+                                     struct, bypassing column checks
+  positional_reference               `#5` reads a column without naming it, bypassing column checks
+  column_alias_list_on_table         `FROM tbl t(a, b, c)` renames the table's columns, bypassing column checks
   limit_not_integer_literal          LIMIT must be an integer literal so it can be clamped
   order_level_aggregate_over_lines   SUM/AVG/MEDIAN/... of an order-level column (repeated on every line) whose rows
                                      are not one per order: it must read from a subquery/CTE that groups by the
@@ -120,7 +123,8 @@ def verify(sql: str, policy: Policy, dialect: str = DEFAULT_DIALECT, critic: boo
     table_violations, referenced_names = _table_violations(tree, policy)
     column_violations, warnings = _column_findings(tree, policy, referenced_names)
     violations = _dedupe(comment_violations + _forbidden_statement_violations(tree) + _function_violations(tree)
-                         + table_violations + column_violations + _filter_only_violations(tree, policy))
+                         + table_violations + column_violations + _unnamed_column_violations(tree, policy)
+                         + _filter_only_violations(tree, policy))
     grain = _order_grain_violations(tree, policy)
     if critic:
         violations = _dedupe(violations + grain)
@@ -221,9 +225,23 @@ def _column_findings(tree: exp.Expression, policy: Policy, table_names: set[str]
                 violations.append(f"blocked_column: {node.name}")
             elif column in policy.restricted_columns:
                 warnings.append(f"restricted_column: {node.name} (mask in the answer)")
-            elif not node.table and column in table_names:
+            elif column in table_names:
                 violations.append(f"whole_row_reference: {node.name}")
     return violations, warnings
+
+
+def _unnamed_column_violations(tree: exp.Expression, policy: Policy) -> list[str]:
+    """Ways to reach a table's column without writing its name: by position, or by renaming it in the alias."""
+    found = ["positional_reference: usa el nombre de la columna" for _ in tree.find_all(exp.PositionalColumn)]
+    for source in tree.find_all(exp.Table, exp.Subquery):
+        alias = source.args.get("alias")
+        if alias is None or not alias.columns:
+            continue
+        while isinstance(source, exp.Subquery):
+            source = source.this   # `((tbl)) t(a, b)`; a real subquery ends at its SELECT
+        if isinstance(source, exp.Table) and source.name.lower() in policy.allowed_tables:
+            found.append(f"column_alias_list_on_table: {source.name}")
+    return found
 
 
 def _filter_only_violations(tree: exp.Expression, policy: Policy) -> list[str]:

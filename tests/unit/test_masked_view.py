@@ -11,11 +11,13 @@ from src.policies.output_guardrail import MASK
 from src.policies.sql_verifier import load_policy, verify
 from src.runtime.pipelines.text2sql import Text2SQLPipeline
 from src.runtime.providers.llm_client import FakeLLM
+from src.toolkits.db import masked_copy
 from src.toolkits.db.executor import SQLExecutionError, run_query
 
 POLICY = load_policy(Path(__file__).resolve().parents[2] / "configs/domain/chilecompra.yaml")
 PRIVATE_NAMES = ("Juan Perez", "Sin Rut")   # flag TRUE and flag NULL
 BLOCKED_VALUE = "11111111-1"                 # stored in RutSucursal, a blocked column
+FILTER_ONLY_VALUE = "texto reservado"        # stored in EspecificacionProveedor, a filter-only column
 
 
 @pytest.fixture()
@@ -23,9 +25,9 @@ def db(tmp_path):
     p = tmp_path / "t.duckdb"
     con = duckdb.connect(str(p))
     con.execute("create table oc_lineas(Codigo varchar, NombreProveedor varchar, es_persona_natural boolean, "
-                "totalLineaNeto double, RutSucursal varchar)")
-    con.execute(f"insert into oc_lineas values ('A','Juan Perez',true,10,'{BLOCKED_VALUE}'),"
-                "('B','Empresa SA',false,20,null),('C','Sin Rut',null,5,null)")
+                "totalLineaNeto double, RutSucursal varchar, Nombre varchar, EspecificacionProveedor varchar)")
+    con.execute(f"insert into oc_lineas values ('A','Juan Perez',true,10,'{BLOCKED_VALUE}',null,'{FILTER_ONLY_VALUE}'),"
+                "('B','Empresa SA',false,20,null,null,null),('C','Sin Rut',null,5,null,null,null)")
     con.execute("create table not_allowed as select 'Juan Perez' as secret")
     con.close()
     return p
@@ -56,7 +58,6 @@ def generate(db, sql):
                  id="unnest_with_column_alias"),
     pytest.param("SELECT v FROM (SELECT Codigo, NombreProveedor FROM oc_lineas) UNPIVOT (v FOR k IN (NombreProveedor))",
                  id="unpivot"),
-    pytest.param("SELECT #1 FROM (SELECT NombreProveedor FROM oc_lineas) s", id="positional_reference"),
     pytest.param("WITH oc_lineas AS (SELECT NombreProveedor AS x FROM oc_lineas) SELECT x FROM oc_lineas",
                  id="cte_named_like_the_table"),
 ])
@@ -164,7 +165,8 @@ def test_copy_stores_no_private_name_and_no_blocked_column(db):
     con = duckdb.connect(str(copy), read_only=True)
     assert con.execute("select table_name from duckdb_tables()").fetchall() == [("oc_lineas",)]
     cur = con.execute("select * from oc_lineas order by Codigo")
-    assert [d[0] for d in cur.description] == ["Codigo", "NombreProveedor", "es_persona_natural", "totalLineaNeto"]
+    assert [d[0] for d in cur.description] == ["Codigo", "NombreProveedor", "es_persona_natural", "totalLineaNeto",
+                                               "Nombre", "EspecificacionProveedor"]
     assert_nothing_private(str(cur.fetchall()))
     con.close()
     assert not any(secret.encode() in copy.read_bytes() for secret in (*PRIVATE_NAMES, BLOCKED_VALUE))
@@ -186,7 +188,7 @@ def test_copy_is_reused_until_the_source_or_the_policy_changes(db):
     assert list(copies(db)) == [first] and first.stat().st_mtime_ns == built_at
 
     con = duckdb.connect(str(db))
-    con.execute("insert into oc_lineas values ('D','Otra SA',false,1,null)")
+    con.execute("insert into oc_lineas values ('D','Otra SA',false,1,null,null,null)")
     con.close()
     assert run_query(db, count, policy=POLICY)[1] == [(4,)]
     [second] = copies(db)
@@ -204,3 +206,102 @@ def test_concurrent_calls_share_one_copy(db):
                                 range(16)))
     assert results == [[(3,)]] * 16
     assert len(list(copies(db))) == 1
+
+
+@pytest.mark.parametrize("sql, code", [
+    pytest.param("SELECT #5 FROM oc_lineas UNION ALL SELECT #6 FROM oc_lineas", "positional_reference", id="union"),
+    pytest.param("SELECT #1 FROM (SELECT NombreProveedor FROM oc_lineas) s", "positional_reference", id="over_subquery"),
+    pytest.param("SELECT upper(#6) FROM oc_lineas", "positional_reference", id="inside_function"),
+    pytest.param("SELECT r FROM oc_lineas t(a,b,c,d,e,r)", "column_alias_list_on_table", id="alias_list"),
+    pytest.param("SELECT u.f FROM oc_lineas AS u(a,b,c,d,e,f) WHERE u.a = 'A'", "column_alias_list_on_table",
+                 id="alias_list_qualified"),
+    pytest.param("SELECT r FROM ((oc_lineas)) AS t(a,b,c,d,e,r)", "column_alias_list_on_table",
+                 id="alias_list_parenthesized"),
+    pytest.param("SELECT main.oc_lineas FROM oc_lineas", "whole_row_reference", id="schema_qualified_row"),
+    pytest.param('SELECT t."main"."oc_lineas" FROM oc_lineas', "whole_row_reference", id="catalog_qualified_row"),
+    pytest.param("SELECT (main.oc_lineas).EspecificacionProveedor AS x FROM oc_lineas", "whole_row_reference",
+                 id="field_of_qualified_row"),
+])
+def test_columns_cannot_be_read_without_naming_them(db, sql, code):
+    r = generate(db, sql)
+    assert r.status == "failed" and not r.rows, r.rows
+    assert any(v.startswith(code) for v in r.attempts[0].violations), r.attempts[0].violations
+
+
+def test_column_alias_list_on_a_cte_or_subquery_still_runs(db):
+    r = generate(db, "WITH w AS (SELECT Codigo FROM oc_lineas) SELECT s.y FROM (SELECT x FROM w t(x)) s(y)")
+    assert r.status == "ok" and r.rows, r.attempts[0]
+
+
+PERSONAL_DATA = [
+    ("Escribir a juan.perez+oc@correo-ejemplo.cl hoy", "juan.perez"),
+    ("enviar a maria.rojas @ejemplo.cl", "maria.rojas"),
+    ("correo pedro.diaz@ejemplo. com", "pedro.diaz"),
+    ("copia a luis.vera@gmail", "luis.vera"),
+    ("contacto ana.mora@institucion.", "ana.mora"),
+    ("RUT 12.345.678-5 del titular", "12.345.678-5"),
+    ("depositar a 11111111-1.", "11111111-1"),
+    ("Rut: 7654321-0", "7654321-0"),
+    ("llamar al +56 9 8765 4321", "8765 4321"),
+    ("Fono: 41-2345678", "2345678"),
+    ("Celular 987654321", "987654321"),
+    ("coordinar con Ana Soto 987654322", "987654322"),
+    ("consultas 9 8765 4323 en la tarde", "8765 4323"),
+]
+ORDINARY_TEXT = [
+    "Orden 4168-1179-SE22 de la licitación 1057489-23-LE26",
+    "912345678 GUANTE DE NITRILO TALLA M",
+    "repuesto código 912345679",
+    "presupuesto $ 950000000 o $950.000.000",
+    "1500000 unidades de 2.500 mg, lote 20260115",
+    "referencia interna 1234567-8",
+    "medidas 120x80 cm, 9 a 18 horas",
+    "2 cajas @ 1500 cada una, entrega 100 % en bodega",
+]
+
+
+def insert_texts(db, texts):
+    con = duckdb.connect(str(db))
+    con.execute("delete from oc_lineas")
+    con.executemany("insert into oc_lineas values (?,'Empresa SA',false,1,null,?,?)",
+                    [(f"{i:02d}", text, text) for i, text in enumerate(texts)])
+    con.close()
+
+
+def test_contact_data_and_ruts_inside_text_are_not_stored_in_the_copy(db):
+    insert_texts(db, [text for text, _ in PERSONAL_DATA])
+    r = generate(db, "SELECT Nombre FROM oc_lineas ORDER BY Codigo")
+    assert r.status == "ok", r.attempts[0]
+    for (text, secret), (stored,) in zip(PERSONAL_DATA, r.rows, strict=True):
+        assert secret not in stored and "OMITIDO]" in stored, (text, stored)
+    [copy] = copies(db)
+    assert not any(secret.encode() in copy.read_bytes() for _, secret in PERSONAL_DATA)
+    con = duckdb.connect(str(copy), read_only=True)
+    filter_only = str(con.execute("select EspecificacionProveedor from oc_lineas").fetchall())
+    con.close()
+    assert not any(secret in filter_only for _, secret in PERSONAL_DATA)
+
+
+def test_codes_and_quantities_in_text_survive(db):
+    insert_texts(db, ORDINARY_TEXT)
+    r = generate(db, "SELECT Nombre FROM oc_lineas ORDER BY Codigo")
+    assert [stored for (stored,) in r.rows] == ORDINARY_TEXT
+
+
+def test_name_with_any_unconfirmed_row_is_masked_on_every_row(db):
+    con = duckdb.connect(str(db))
+    con.execute("insert into oc_lineas values ('D','Mixta Uno',false,1,null,null,null),"
+                "('E',' Mixta Uno ',true,1,null,null,null),('F','Mixta Dos',false,1,null,null,null),"
+                "('G','Mixta Dos',null,1,null,null,null)")
+    con.close()
+    r = generate(db, "SELECT NombreProveedor FROM oc_lineas WHERE Codigo >= 'B' ORDER BY Codigo")
+    assert r.rows == [("Empresa SA",), (MASK,), (MASK,), (MASK,), (MASK,), (MASK,)]
+
+
+def test_copy_is_rebuilt_when_the_masking_rules_change(db, monkeypatch):
+    run_query(db, "SELECT Codigo FROM oc_lineas", policy=POLICY)
+    [first] = copies(db)
+    monkeypatch.setattr(masked_copy, "RULES_FINGERPRINT", "other rules")
+    run_query(db, "SELECT Codigo FROM oc_lineas", policy=POLICY)
+    [second] = copies(db)
+    assert second != first

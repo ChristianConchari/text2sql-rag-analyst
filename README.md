@@ -2,7 +2,7 @@
 
 A verifiable, multi-agent conversational analyst for Chilean public procurement data (**ChileCompra**, January 2026: 349,374 order lines / 131,720 purchase orders) and its legal framework (**Law 19.886** and **Decree 661**: 325 articles / 530 chunks).
 
-Built as the final project for *Procesamiento de Lenguaje Natural III* (Master of Artificial Intelligence, FIUBA / University of Buenos Aires). The system runs fully locally on a single 12 GB GPU (`qwen2.5-coder:14b-8k` on Ollama) behind a FastAPI service, an optional Angular web UI, and a 335-test automated suite.
+Built as the final project for *Procesamiento de Lenguaje Natural III* (Master of Artificial Intelligence, FIUBA / University of Buenos Aires). The system runs fully locally on a single 12 GB GPU (`qwen2.5-coder:14b-8k` on Ollama) behind a FastAPI service, an optional Angular web UI, and a 348-test automated suite.
 
 - **Technical Report (PDF, Spanish):** [docs/informe_tecnico.pdf](docs/informe_tecnico.pdf)
 
@@ -39,7 +39,7 @@ Every request to `POST /api/ask` is classified by a **router agent** into one of
 ### Multi-agent verification loops & security
 
 - **SQL generator ⇄ verifier (`sql_loop.py`, up to 3 retries):** The generator receives a verified column glossary and exact entity spellings from a deterministic `ValueIndex`. A deterministic `sqlglot` verifier enforces read-only `SELECT`/`WITH`, whitelisted tables, `LIMIT` bounds (100 default / 1,000 max), blocked PII columns, filter-only free-text predicates, and an **order-grain rule** that rejects aggregations of order-level totals over line rows and instructs the generator to deduplicate via a CTE.
-- **Masked database copy (`masked_copy.py`):** Model-generated SQL never opens the original database. It runs against a copy that holds only the allowed tables, without the blocked columns, with `NombreProveedor` masked unless the row's `es_persona_natural` is explicitly `FALSE`. The copy is built on the first query (about 4 s for the January 2026 data, 100 MB), kept in `.masked_cache/` next to the database, and rebuilt when the database or the policy changes. If it cannot be built, the query does not run (fail-closed).
+- **Masked database copy (`masked_copy.py`):** Model-generated SQL never opens the original database. It runs against a copy that holds only the allowed tables, without the blocked columns, with `NombreProveedor` masked unless `es_persona_natural` is explicitly `FALSE` on every row with that name, and with e-mails, phone numbers and RUTs in any text column replaced by a placeholder (strict patterns, so some unusual formats get through). The copy is built on the first query (about 30 s for the January 2026 data, 100 MB), kept in `.masked_cache/` next to the database, and rebuilt when the database, the policy or the masking rules change. If it cannot be built, the query does not run (fail-closed).
 - **Document writer ⇄ citation verifier (`doc_loop.py`, up to 3 retries):** Retrieved articles (top-5, cosine threshold `0.57`) are passed delimited as *data*, not instructions. A deterministic parser verifies that every bracketed citation exists in the retrieved set, triggering a retry otherwise.
 - **Defense in depth:** Security policies cannot be toggled off by ablation flags (`configs/pipeline/sql_features.yaml`), DuckDB runs with `enable_external_access = false`, and `eval/attack_cases.yaml` tests 84 SQL attack vectors in CI.
 
@@ -123,7 +123,7 @@ Requires [uv](https://docs.astral.sh/uv/) and Python 3.12 (the test suite uses d
 
 ```bash
 uv sync                  # creates .venv
-uv run pytest -q         # runs all 335 tests offline
+uv run pytest -q         # runs all 348 tests offline
 scripts/gate.sh          # repo gate (frozen lock on Python 3.12; exit 0 = green)
 ```
 
@@ -242,7 +242,7 @@ text2sql-rag-analyst/
 │   ├── rag/                     # Prompts, ValueIndex, dense bge-m3 retriever with cache, citations
 │   ├── runtime/                 # Pipeline, LLM client + FakeLLM, trace, token usage, audit log
 │   └── toolkits/db/             # Read-only DuckDB executor (external access disabled) and masked copy
-└── tests/unit/                  # 335 automated tests (offline, FakeLLM)
+└── tests/unit/                  # 348 automated tests (offline, FakeLLM)
 ```
 
 <details>
@@ -262,6 +262,7 @@ text2sql-rag-analyst/
 | `scripts/gate.sh`, `scripts/export_openapi.py`, `scripts/smoke_llm.py` | Repo gate, OpenAPI exporter, and LLM endpoint smoke test |
 | `src/policies/sql_verifier.py` | Deterministic `sqlglot` AST verifier (read-only, tables, `LIMIT`, PII, filter-only columns, order grain) |
 | `src/policies/policy.py` | Loads domain rules from `configs/domain/*.yaml` |
+| `src/policies/text_scrubber.py` | Replaces e-mails, RUTs and phone numbers inside text |
 | `src/policies/output_guardrail.py` | The mask text for personal data and the count of masked values |
 | `src/policies/citation_verifier.py`, `src/agents/orchestration/doc_loop.py` | Deterministic citation check and retry loop (up to 3 retries) |
 | `src/agents/orchestration/` | Router, SQL generator⇄verifier loop, and composer |

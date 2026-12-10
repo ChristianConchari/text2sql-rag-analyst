@@ -78,7 +78,7 @@ export interface components {
             columns: string[];
             /**
              * Rows
-             * @description Already masked by the output guardrail
+             * @description Personal data is already masked in the database copy the query ran on
              * @default []
              */
             rows: unknown[][];
