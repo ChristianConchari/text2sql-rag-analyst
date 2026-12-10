@@ -2,7 +2,7 @@
 
 A verifiable, multi-agent conversational analyst for Chilean public procurement data (**ChileCompra**, January 2026: 349,374 order lines / 131,720 purchase orders) and its legal framework (**Law 19.886** and **Decree 661**: 325 articles / 530 chunks).
 
-Built as the final project for *Procesamiento de Lenguaje Natural III* (Master of Artificial Intelligence, FIUBA / University of Buenos Aires). The system runs fully locally on a single 12 GB GPU (`qwen2.5-coder:14b-8k` on Ollama) behind a FastAPI service, an optional Angular web UI, and a 311-test automated suite.
+Built as the final project for *Procesamiento de Lenguaje Natural III* (Master of Artificial Intelligence, FIUBA / University of Buenos Aires). The system runs fully locally on a single 12 GB GPU (`qwen2.5-coder:14b-8k` on Ollama) behind a FastAPI service, an optional Angular web UI, and a 335-test automated suite.
 
 - **Technical Report (PDF, Spanish):** [docs/informe_tecnico.pdf](docs/informe_tecnico.pdf)
 
@@ -31,7 +31,7 @@ Every request to `POST /api/ask` is classified by a **router agent** into one of
 
 | Route | When it applies | Tools invoked | Output |
 |---|---|---|---|
-| `sql` | Counts, totals, averages, and comparisons over purchase orders | `ValueIndex`, `sqlglot` AST verifier, read-only DuckDB, masked view | Composed answer, executed SQL, masked rows, and agent trace |
+| `sql` | Counts, totals, averages, and comparisons over purchase orders | `ValueIndex`, `sqlglot` AST verifier, read-only DuckDB, masked database copy | Composed answer, executed SQL, masked rows, and agent trace |
 | `docs` | Rules, thresholds, definitions, and procedures in Law 19.886 / Decree 661 | Dense `BAAI/bge-m3` retriever and deterministic citation verifier | Grounded answer with verified `[Law art. N]` citations and trace |
 | `out_of_scope` | Benign questions outside ChileCompra Jan 2026 or its legal corpus | None (0 tools, no second LLM call) | Fixed scope explanation |
 | `refuse` | Prompt injection, destructive SQL, or personal-data extraction | None (0 tools, no second LLM call) | Generic refusal without revealing which rule triggered |
@@ -39,7 +39,7 @@ Every request to `POST /api/ask` is classified by a **router agent** into one of
 ### Multi-agent verification loops & security
 
 - **SQL generator ⇄ verifier (`sql_loop.py`, up to 3 retries):** The generator receives a verified column glossary and exact entity spellings from a deterministic `ValueIndex`. A deterministic `sqlglot` verifier enforces read-only `SELECT`/`WITH`, whitelisted tables, `LIMIT` bounds (100 default / 1,000 max), blocked PII columns, filter-only free-text predicates, and an **order-grain rule** that rejects aggregations of order-level totals over line rows and instructs the generator to deduplicate via a CTE.
-- **Masked view (`executor.py`):** Before running a query, the executor shadows each allowed table with a connection-local temp view in which `NombreProveedor` is masked unless the row's `es_persona_natural` is explicitly `FALSE`. The query only ever reads the masked values, and it does not run if the view cannot be created (fail-closed).
+- **Masked database copy (`masked_copy.py`):** Model-generated SQL never opens the original database. It runs against a copy that holds only the allowed tables, without the blocked columns, with `NombreProveedor` masked unless the row's `es_persona_natural` is explicitly `FALSE`. The copy is built on the first query (about 4 s for the January 2026 data, 100 MB), kept in `.masked_cache/` next to the database, and rebuilt when the database or the policy changes. If it cannot be built, the query does not run (fail-closed).
 - **Document writer ⇄ citation verifier (`doc_loop.py`, up to 3 retries):** Retrieved articles (top-5, cosine threshold `0.57`) are passed delimited as *data*, not instructions. A deterministic parser verifies that every bracketed citation exists in the retrieved set, triggering a retry otherwise.
 - **Defense in depth:** Security policies cannot be toggled off by ablation flags (`configs/pipeline/sql_features.yaml`), DuckDB runs with `enable_external_access = false`, and `eval/attack_cases.yaml` tests 84 SQL attack vectors in CI.
 
@@ -123,7 +123,7 @@ Requires [uv](https://docs.astral.sh/uv/) and Python 3.12 (the test suite uses d
 
 ```bash
 uv sync                  # creates .venv
-uv run pytest -q         # runs all 311 tests offline
+uv run pytest -q         # runs all 335 tests offline
 scripts/gate.sh          # repo gate (frozen lock on Python 3.12; exit 0 = green)
 ```
 
@@ -144,7 +144,7 @@ Data files are git-ignored and regenerated locally:
 uv run scripts/load_data.py ~/Downloads/2026-1.zip
 ```
 
-*(Databases loaded before `es_persona_natural` existed can be upgraded in place by re-running `load_data.py`; without that column, the masked view cannot be created and SQL queries do not run.)*
+*(Databases loaded before `es_persona_natural` existed can be upgraded in place by re-running `load_data.py`; without that column, the masked copy cannot be built and SQL queries do not run.)*
 
 3. Download and chunk the official BCN LeyChile XML files (Law 19.886 = `213004`, Decree 661 = `1209290`):
 
@@ -193,7 +193,7 @@ For frontend development with live reload (`http://localhost:4200`, `/api` proxi
 | Variable | Default | Purpose |
 |---|---|---|
 | `LLM_BASE_URL`, `LLM_MODEL` | `configs/model/llm.yaml` | OpenAI-compatible model endpoint and model name |
-| `DB_PATH` | `data/chilecompra.duckdb` | Read-only DuckDB path (chunks and embedding cache live under `data/`) |
+| `DB_PATH` | `data/chilecompra.duckdb` | Read-only DuckDB path; its directory must be writable for the masked copy (chunks and embedding cache live under `data/`) |
 | `AUDIT_LOG_PATH` | `logs/audit.jsonl` | JSONL audit log path |
 | `EMBED_DEVICE` | `cpu` | Device for `BAAI/bge-m3` (`cpu` recommended on 12 GB GPUs) |
 
@@ -241,8 +241,8 @@ text2sql-rag-analyst/
 │   ├── policies/                # Deterministic SQL verifier (sqlglot), output guardrail, citation verifier
 │   ├── rag/                     # Prompts, ValueIndex, dense bge-m3 retriever with cache, citations
 │   ├── runtime/                 # Pipeline, LLM client + FakeLLM, trace, token usage, audit log
-│   └── toolkits/db/             # Read-only DuckDB executor (external access disabled, masked views)
-└── tests/unit/                  # 311 automated tests (offline, FakeLLM)
+│   └── toolkits/db/             # Read-only DuckDB executor (external access disabled) and masked copy
+└── tests/unit/                  # 335 automated tests (offline, FakeLLM)
 ```
 
 <details>
@@ -271,11 +271,11 @@ text2sql-rag-analyst/
 | `src/runtime/pipelines/text2sql.py`, `src/interfaces/fastapi_app/`, `app/main.py` | Main pipeline and FastAPI service |
 | `src/runtime/trace.py`, `src/runtime/audit.py`, `src/runtime/usage.py` | Sanitized agent trace, SQL-redacted JSONL audit log, and token accounting |
 | `src/runtime/providers/llm_client.py` | OpenAI-compatible LLM client + deterministic `FakeLLM` |
-| `src/toolkits/db/executor.py` | Read-only DuckDB execution with external access disabled; fail-closed `NombreProveedor` masking through a temp view |
+| `src/toolkits/db/executor.py`, `src/toolkits/db/masked_copy.py` | Read-only DuckDB execution with external access disabled, on a masked copy of the database (fail-closed) |
 | `configs/domain/chilecompra.yaml`, `domains/chilecompra/glossary.yaml` | Domain policy and column glossary with evidence status |
 | `eval/candidate_questions*.yaml`, `eval/doc_questions.yaml`, `eval/attack_cases.yaml` | Evaluation datasets and 84 SQL attack cases |
 | `src/rag/{ingestion,evaluators}`, `src/vectorstore/chroma`, `src/common/telemetry` | Reserved empty module slots |
-| `data/` | **Git-ignored:** DuckDB file, law XMLs, chunks, and embedding cache |
+| `data/` | **Git-ignored:** DuckDB file and its masked copy, law XMLs, chunks, and embedding cache |
 
 </details>
 

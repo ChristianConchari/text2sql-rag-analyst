@@ -15,8 +15,9 @@ Rules (violation code -> why):
                                      redundantly, on the raw text outside string literals)
   multiple_statements                stacked statements are the classic injection
   not_select                         only SELECT/WITH...SELECT/UNION; DDL, DML, COPY, ATTACH, SET, ... never run
-  forbidden_statement                a forbidden statement type nested anywhere (e.g. SELECT ... INTO)
-  blocked_function                   file/network/env access: read_*, *_scan, glob, getenv, duckdb_*, COLUMNS(...), ...
+  forbidden_statement                a forbidden statement type nested anywhere (e.g. SELECT ... INTO, SUMMARIZE)
+  blocked_function                   file/network/env access: read_*, *_scan, glob, getenv, duckdb_*, COLUMNS(...),
+                                     and stats() / json_serialize_plan, which reveal stored values
   table_function_or_file_source      a FROM/JOIN/LATERAL source other than a table name, subquery or UNNEST: table
                                      functions (read_csv('x'), LATERAL f(...)) can read around the table allow-list
   table_not_allowed                  table is neither in policy.allowed_tables nor a CTE defined in the query
@@ -57,6 +58,7 @@ BLOCKED_FUNCTIONS = frozenset({
     "parquet_metadata", "parquet_schema", "parquet_file_metadata", "iceberg_scan",
     "delta_scan", "duckdb_settings", "duckdb_extensions", "pragma_database_list",
     "write_csv", "write_parquet", "sqlite_scan", "postgres_scan", "mysql_scan",
+    "stats", "json_serialize_plan",   # column statistics and query plans reveal stored values
 })
 BLOCKED_FUNCTION_RE = re.compile(r"^(read_.*|.*_scan|pragma_.*|duckdb_.*)$")
 
@@ -64,7 +66,7 @@ FORBIDDEN_NODES = tuple(
     getattr(exp, n) for n in (
         "Insert", "Update", "Delete", "Merge", "Create", "Drop", "Alter", "TruncateTable",
         "Copy", "Attach", "Detach", "Pragma", "Command", "Set", "Use", "Into", "Transaction",
-        "Commit", "Rollback", "Export", "LoadData", "Install", "Describe", "Show",
+        "Commit", "Rollback", "Export", "LoadData", "Install", "Describe", "Show", "Summarize",
     ) if hasattr(exp, n)
 )
 

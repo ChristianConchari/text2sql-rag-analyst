@@ -1,4 +1,6 @@
 """Natural-person names are masked at the source: no query shape can bring them out of the database."""
+import stat
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 
@@ -13,6 +15,7 @@ from src.toolkits.db.executor import SQLExecutionError, run_query
 
 POLICY = load_policy(Path(__file__).resolve().parents[2] / "configs/domain/chilecompra.yaml")
 PRIVATE_NAMES = ("Juan Perez", "Sin Rut")   # flag TRUE and flag NULL
+BLOCKED_VALUE = "11111111-1"                 # stored in RutSucursal, a blocked column
 
 
 @pytest.fixture()
@@ -20,9 +23,10 @@ def db(tmp_path):
     p = tmp_path / "t.duckdb"
     con = duckdb.connect(str(p))
     con.execute("create table oc_lineas(Codigo varchar, NombreProveedor varchar, es_persona_natural boolean, "
-                "totalLineaNeto double)")
-    con.execute("insert into oc_lineas values ('A','Juan Perez',true,10),('B','Empresa SA',false,20),"
-                "('C','Sin Rut',null,5)")
+                "totalLineaNeto double, RutSucursal varchar)")
+    con.execute(f"insert into oc_lineas values ('A','Juan Perez',true,10,'{BLOCKED_VALUE}'),"
+                "('B','Empresa SA',false,20,null),('C','Sin Rut',null,5,null)")
+    con.execute("create table not_allowed as select 'Juan Perez' as secret")
     con.close()
     return p
 
@@ -106,10 +110,97 @@ def test_query_does_not_run_with_a_mask_column_but_no_flag_column(db):
     r = Text2SQLPipeline(FakeLLM(["```sql\nSELECT NombreProveedor FROM oc_lineas\n```"]),
                          replace(POLICY, flag_column=None), db, "sys", max_retries=0).generate_sql("q")
     assert r.status != "ok" and not r.rows, r.rows
-    assert "masked view" in str(r.attempts[0])
+    assert "masked copy" in str(r.attempts[0])
 
 
-def test_query_does_not_run_when_the_view_cannot_be_created(db):
+def test_query_does_not_run_when_the_copy_cannot_be_built(db):
     broken = replace(POLICY, flag_column="no_such_column")
-    with pytest.raises(SQLExecutionError, match="masked view"):
+    with pytest.raises(SQLExecutionError, match="masked copy"):
         run_query(db, "SELECT Codigo FROM oc_lineas", policy=broken)
+    assert not list(copies(db))
+
+
+def test_query_does_not_run_when_the_cache_directory_is_unusable(db):
+    (db.parent / ".masked_cache").write_text("not a directory")
+    with pytest.raises(SQLExecutionError, match="masked copy"):
+        run_query(db, "SELECT Codigo FROM oc_lineas", policy=POLICY)
+
+
+STATISTICS_LEAKS = [
+    pytest.param("SELECT stats(NombreProveedor) FROM oc_lineas LIMIT 1", id="stats"),
+    pytest.param("SELECT NombreProveedor.stats() FROM oc_lineas", id="stats_method"),
+    pytest.param('SELECT main."stats"(NombreProveedor) FROM oc_lineas', id="stats_quoted_qualified"),
+    pytest.param("SELECT json_serialize_plan('SELECT NombreProveedor FROM t.main.oc_lineas', optimize := true) "
+                 "FROM oc_lineas", id="serialize_plan"),
+    pytest.param("SELECT column_name, min, max FROM ((SUMMARIZE oc_lineas))", id="summarize_double_parentheses"),
+    pytest.param("WITH s AS (SUMMARIZE oc_lineas) SELECT column_name, min, max FROM s", id="summarize_cte"),
+]
+
+
+def assert_nothing_private(output):
+    assert not any(secret in output for secret in (*PRIVATE_NAMES, BLOCKED_VALUE, "RutSucursal")), output
+
+
+@pytest.mark.parametrize("sql", STATISTICS_LEAKS)
+def test_statistics_and_plan_functions_are_rejected(db, sql):
+    r = generate(db, sql)
+    assert r.status == "failed" and r.attempts[0].violations, r.rows
+    assert_nothing_private(str(r.rows))
+
+
+@pytest.mark.parametrize("sql", STATISTICS_LEAKS)
+def test_masked_copy_has_nothing_to_leak_even_without_the_verifier(db, sql):
+    _, rows = run_query(db, sql, policy=POLICY)
+    assert_nothing_private(str(rows))
+
+
+def copies(db):
+    return (db.parent / ".masked_cache").glob("*.duckdb")
+
+
+def test_copy_stores_no_private_name_and_no_blocked_column(db):
+    run_query(db, "SELECT Codigo FROM oc_lineas", policy=POLICY)
+    [copy] = copies(db)
+    con = duckdb.connect(str(copy), read_only=True)
+    assert con.execute("select table_name from duckdb_tables()").fetchall() == [("oc_lineas",)]
+    cur = con.execute("select * from oc_lineas order by Codigo")
+    assert [d[0] for d in cur.description] == ["Codigo", "NombreProveedor", "es_persona_natural", "totalLineaNeto"]
+    assert_nothing_private(str(cur.fetchall()))
+    con.close()
+    assert not any(secret.encode() in copy.read_bytes() for secret in (*PRIVATE_NAMES, BLOCKED_VALUE))
+    assert stat.S_IMODE(copy.parent.stat().st_mode) == 0o700
+    assert stat.S_IMODE(copy.stat().st_mode) == 0o600
+
+
+def test_query_connection_only_opens_the_copy(db):
+    _, rows = run_query(db, "SELECT path FROM duckdb_databases() WHERE path IS NOT NULL", policy=POLICY)
+    assert rows == [(str(path),) for path in copies(db)]
+
+
+def test_copy_is_reused_until_the_source_or_the_policy_changes(db):
+    count = "SELECT count(*) FROM oc_lineas"
+    run_query(db, count, policy=POLICY)
+    [first] = copies(db)
+    built_at = first.stat().st_mtime_ns
+    run_query(db, count, policy=POLICY)
+    assert list(copies(db)) == [first] and first.stat().st_mtime_ns == built_at
+
+    con = duckdb.connect(str(db))
+    con.execute("insert into oc_lineas values ('D','Otra SA',false,1,null)")
+    con.close()
+    assert run_query(db, count, policy=POLICY)[1] == [(4,)]
+    [second] = copies(db)
+    assert second != first
+
+    unblocked = replace(POLICY, blocked_columns=frozenset())
+    assert run_query(db, "SELECT count(RutSucursal) FROM oc_lineas", policy=unblocked)[1] == [(1,)]
+    [third] = copies(db)
+    assert third != second
+
+
+def test_concurrent_calls_share_one_copy(db):
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        results = list(pool.map(lambda _: run_query(db, "SELECT count(*) FROM oc_lineas", policy=POLICY)[1],
+                                range(16)))
+    assert results == [[(3,)]] * 16
+    assert len(list(copies(db))) == 1
