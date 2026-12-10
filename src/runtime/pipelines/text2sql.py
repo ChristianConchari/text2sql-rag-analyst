@@ -96,7 +96,7 @@ class Text2SQLPipeline:
         hits = self.value_index.lookup(question) if (self.value_index and f.value_lookup) else []
         context = format_hits(hits) if hits else None
         retries = min(self.max_retries, f.effective_retries)
-        return run_sql_loop(question, self.llm, self.policy, lambda s: run_query(self.db_path, s),
+        return run_sql_loop(question, self.llm, self.policy, lambda s: run_query(self.db_path, s, policy=self.policy),
                             self.system_prompt, retries, context=context, critic=f.critic,
                             max_completion_tokens=f.max_completion_tokens, trace=trace)
 

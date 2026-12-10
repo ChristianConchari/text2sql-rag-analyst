@@ -54,7 +54,7 @@ class AskResponse(_Response):
     answer: str
     sql: str | None = None
     columns: list[str] = []
-    rows: list[list[Any]] = Field(default=[], description="Already masked by the output guardrail")
+    rows: list[list[Any]] = Field(default=[], description="Personal data is already masked in the database copy the query ran on")
     warnings: list[str] = []
     attempts: int = 0
     citations: list[Citation] = []
