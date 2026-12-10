@@ -1,8 +1,8 @@
 """Generator <-> verifier loop: ask the model for SQL, verify, execute, and feed failures back.
 
-Guarantees: only SQL returned by `verify` is ever executed, and the rows in the result are already masked by
-the output guardrail. Gives up after `1 + max_retries` model calls. Does not judge whether a valid query
-actually answers the question.
+Guarantees: only SQL returned by `verify` is ever executed. Masking is the job of `execute` (see
+src/toolkits/db/executor.py): the loop passes its rows through. Gives up after `1 + max_retries` model calls.
+Does not judge whether a valid query actually answers the question.
 """
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
-from src.policies.output_guardrail import mask_rows
+from src.policies.output_guardrail import count_masked
 from src.policies.sql_verifier import DEFAULT_DIALECT, Policy, Verdict, verify
 from src.runtime.providers.llm_client import ChatModel, LLMError
 from src.runtime.trace import (EXECUTOR, GUARDRAIL, SQL_GENERATOR, SQL_VERIFIER, Trace, describe_sql,
@@ -40,7 +40,7 @@ class LoopResult:
     status: str                      # ok | declined | failed
     sql: str | None = None
     columns: list[str] = field(default_factory=list)
-    rows: list[tuple[Any, ...]] = field(default_factory=list)   # ALREADY masked by the output guardrail
+    rows: list[tuple[Any, ...]] = field(default_factory=list)   # as returned by `execute`, already masked
     warnings: list[str] = field(default_factory=list)
     reason: str | None = None
     attempts: list[Attempt] = field(default_factory=list)
@@ -112,11 +112,10 @@ def run_sql_loop(question: str, llm: ChatModel, policy: Policy, execute: Execute
                 else:
                     tr.add(EXECUTOR, f"{len(rows)} {'fila' if len(rows) == 1 else 'filas'}, DuckDB de solo lectura",
                            "ok", t0, n)
-                    res.status, res.sql, res.columns = "ok", verdict.sql, cols
+                    res.status, res.sql, res.columns, res.rows = "ok", verdict.sql, cols, rows
                     t0 = time.perf_counter()
-                    res.rows = mask_rows(cols, rows, verdict.masked_columns, verdict.flag_column)
-                    if verdict.masked_columns:
-                        hidden = sum(a != b for r_in, r_out in zip(rows, res.rows) for a, b in zip(r_in, r_out))
+                    hidden = count_masked(rows)
+                    if hidden:
                         tr.add(GUARDRAIL, f"{hidden} {'valor enmascarado' if hidden == 1 else 'valores enmascarados'}"
                                " (personas naturales)", "ok", t0, n)
                     res.warnings = verdict.warnings

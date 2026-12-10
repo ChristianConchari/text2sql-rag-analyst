@@ -3,10 +3,10 @@
 `verify(sql, policy, dialect)` is a pure function: no LLM, no database access, no I/O. It guarantees that an
 accepted query is ONE read-only SELECT (or UNION of SELECTs) over allowed tables only, with an integer LIMIT
 <= policy.max_limit, free of comments and of the blocked constructs below. It does NOT check semantics (is the
-answer right?) or cost (a heavy query inside the LIMIT still runs). Result masking is the output guardrail's job.
+answer right?) or cost (a heavy query inside the LIMIT still runs). Masking is the executor's job.
 
 Fail-closed: anything unparseable, ambiguous or not on the allow-list is rejected, never repaired. The only
-rewrites are the LIMIT (default/clamp) and the masking flag (see `masking.py`).
+rewrite is the LIMIT (default/clamp).
 
 Rules (violation code -> why):
   empty_query                        nothing to run
@@ -32,7 +32,7 @@ Rules (violation code -> why):
                                      are not one per order: it must read from a subquery/CTE that groups by the
                                      order key or is DISTINCT (also rejects SUM(DISTINCT amount)). Name-based: an
                                      alias of the column in a CTE without deduplication is not detected.
-Warnings (query still accepted): restricted_column, flag_added, mask_without_flag.
+Warnings (query still accepted): restricted_column.
 """
 from __future__ import annotations
 
@@ -43,7 +43,6 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
-from src.policies.masking import prepare_masking
 from src.policies.policy import Policy, load_policy
 
 __all__ = ["DEFAULT_DIALECT", "Policy", "Verdict", "load_policy", "verify"]
@@ -89,9 +88,6 @@ class Verdict:
     sql: str | None = None          # normalized SQL with the LIMIT enforced (only if ok)
     violations: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-    # Output column names (aliases included) that carry masked data; the output guardrail masks them.
-    masked_columns: list[str] = field(default_factory=list)
-    flag_column: str | None = None
     # Critic findings that were NOT enforced because `critic=False` (the order-grain rule). For ablation: tells how
     # many queries the critic would have rejected. Always empty when the critic is on.
     advisory: list[str] = field(default_factory=list)
@@ -105,7 +101,7 @@ def verify(sql: str, policy: Policy, dialect: str = DEFAULT_DIALECT, critic: boo
     """Check `sql` against `policy`. Returns a `Verdict`; the caller must run `verdict.sql`, never the input.
 
     Two kinds of rules. SAFETY rules (read-only, allowed tables, blocked / filter-only columns, forbidden functions,
-    comments, LIMIT, masking) ALWAYS run. The CRITIC rule (order-grain: semantic correctness, not safety) runs only
+    comments, LIMIT) ALWAYS run. The CRITIC rule (order-grain: semantic correctness, not safety) runs only
     when `critic=True`; with `critic=False` its findings go to `Verdict.advisory` and never reject the query.
     """
     if not sql or not sql.strip():
@@ -133,10 +129,7 @@ def verify(sql: str, policy: Policy, dialect: str = DEFAULT_DIALECT, critic: boo
     if limit_violation:
         return Verdict(False, violations=[limit_violation], warnings=warnings, advisory=advisory)
 
-    masking = prepare_masking(tree, policy)
-    return Verdict(True, sql=tree.sql(dialect=dialect), warnings=warnings + masking.warnings,
-                   masked_columns=masking.masked_columns,
-                   flag_column=policy.flag_column if masking.masked_columns else None, advisory=advisory)
+    return Verdict(True, sql=tree.sql(dialect=dialect), warnings=warnings, advisory=advisory)
 
 
 def _comment_violations(sql: str, dialect: str) -> list[str]:

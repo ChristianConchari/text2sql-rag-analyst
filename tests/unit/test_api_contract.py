@@ -154,16 +154,17 @@ def test_unknown_route_trace(db):
 # ---------- no personal data in the trace ----------
 def test_masked_name_never_reaches_trace_or_warnings(db):
     llm = FakeLLM(['{"route": "sql"}',
-                   # DuckDB's conversion error quotes the value: "Could not convert string 'Juan Perez' ..."
+                   # DuckDB's conversion error quotes the value it read: "Could not convert string '...' ..."
                    sql_block("SELECT CAST(NombreProveedor AS INTEGER) AS n FROM oc_lineas"),
-                   sql_block("SELECT NombreProveedor, totalLineaNeto FROM oc_lineas WHERE NombreProveedor = 'Juan Perez'"),
+                   sql_block("SELECT NombreProveedor, totalLineaNeto FROM oc_lineas WHERE Codigo = 'A'"),
                    "Respuesta."])
     body = ask(client(llm, db))
-    assert SECRET_NAME in str(llm.calls[2])           # the generator did see the DB error (feedback) ...
+    feedback = llm.calls[2][-1]["content"]            # the generator did see the DB error (feedback) ...
+    assert "Could not convert" in feedback and SECRET_NAME not in feedback   # ... which only quotes masked values
     assert body["status"] == "ok" and all(r[0] == MASK for r in body["rows"])
     assert ("Ejecutor", "error") in steps(body) and ("Guardia de salida", "ok") in steps(body)
     leaked = json.dumps({"trace": body["trace"], "warnings": body["warnings"]}, ensure_ascii=False)
-    assert "Juan" not in leaked and "Perez" not in leaked   # ... but neither the trace nor the warnings carry it
+    assert "Juan" not in leaked and "Could not convert" not in leaked   # neither trace nor warnings carry it
     guard = next(s for s in body["trace"] if s["agent"] == "Guardia de salida")
     assert guard["detail"] == "2 valores enmascarados (personas naturales)"
 

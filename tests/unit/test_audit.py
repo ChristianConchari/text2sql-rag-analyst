@@ -94,7 +94,7 @@ def test_lines_are_appended(db, audit_path):
 
 def test_no_personal_data_in_the_file(db, audit_path):
     llm = FakeLLM(['{"route": "sql"}',
-                   # DuckDB's conversion error quotes the value: "Could not convert string 'Juan Perez' ..."
+                   # DuckDB's conversion error quotes the value it read: "Could not convert string '...' ..."
                    sql_block("SELECT CAST(NombreProveedor AS INTEGER) AS n FROM oc_lineas"),
                    sql_block("SELECT NombreProveedor AS juan_perez, totalLineaNeto FROM oc_lineas "
                              "WHERE NombreProveedor = 'Juan Perez'"),
@@ -106,7 +106,8 @@ def test_no_personal_data_in_the_file(db, audit_path):
     assert "juan" not in text.lower() and "perez" not in text.lower()
     assert question not in text and body["answer"] not in text
     [rec] = lines(audit_path)
-    assert rec["row_count"] == 2 and "NombreProveedor = ?" in rec["sql_redacted"]
+    # a filter on a natural person's name matches nothing: the query only sees the mask
+    assert rec["row_count"] == 0 and "NombreProveedor = ?" in rec["sql_redacted"]
     assert ("Ejecutor", "error") in [(s["agent"], s["outcome"]) for s in rec["steps"]]
 
 
