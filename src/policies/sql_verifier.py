@@ -28,8 +28,8 @@ Rules (violation code -> why):
   filter_only_predicate              a filter-only column inside WHERE but not in a whitelisted text predicate
                                      against string literals; anything else could echo the value (e.g. a failing
                                      CAST puts the text in DuckDB's error message, which goes back to the LLM)
-  whole_row_reference                `SELECT t FROM tbl t` or `SELECT main.tbl FROM tbl` returns the whole row as a
-                                     struct, bypassing column checks
+  whole_row_reference                `SELECT t FROM tbl t`, `SELECT s FROM (tbl) s` or `SELECT main.tbl FROM tbl`
+                                     returns the whole row as a struct, bypassing column checks
   positional_reference               `#5` reads a column without naming it, bypassing column checks
   column_alias_list_on_table         `FROM tbl t(a, b, c)` renames the table's columns, bypassing column checks
   limit_not_integer_literal          LIMIT must be an integer literal so it can be clamped
@@ -195,7 +195,8 @@ def _is_allowed_source(source: exp.Expression) -> bool:
 def _table_violations(tree: exp.Expression, policy: Policy) -> tuple[list[str], set[str]]:
     """Check every table against the allow-list. Also returns all table/alias/CTE names seen (lower-cased)."""
     ctes = {c.alias.lower() for c in tree.find_all(exp.CTE)}
-    names: set[str] = set(ctes)
+    # Aliases of every source, not only of tables: in `(tbl) s` the alias sits on the parentheses.
+    names: set[str] = ctes | {a.name.lower() for a in tree.find_all(exp.TableAlias) if a.name}
     found: list[str] = []
     for table in tree.find_all(exp.Table):
         if not isinstance(table.this, exp.Identifier):
@@ -206,8 +207,6 @@ def _table_violations(tree: exp.Expression, policy: Policy) -> tuple[list[str], 
         elif name not in ctes and name not in policy.allowed_tables:
             found.append(f"table_not_allowed: {table.name}")
         names.add(name)
-        if table.alias:
-            names.add(table.alias.lower())
     return found, names
 
 

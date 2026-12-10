@@ -26,12 +26,12 @@ _LABELLED_RUT = re.compile(r"(?i)(\br\.?u\.?[tn]\b\.?[\s:.°º#]*)\d{1,2}\.?\d{3
 # Without dots or label it looks like many codes, so the check digit must be right.
 _PLAIN_RUT = re.compile(r"(?<![\w.\-/])(\d{7,8})-([\dkK])(?![\w\-/]|\.\d)")
 _LABELLED_PHONE = re.compile(
-    r"(?i)(\b(?:tel[eé]fonos?|fonos?|tel|celular(?:es)?|cel|whatsapp|wsp)\b"
-    r"(?:\s*(?:de\s+)?contacto)?(?:[\s:.°º#/\-]|n[°º]|fax)*)"
+    r"(?i)(\b(?:tel[eé]fonos?|fonos?|tel|celular(?:es)?|cel|m[oó]vil(?:es)?|contacto|whatsapp|wsp)\b"
+    r"(?:\s*(?:de\s+)?contacto)?(?:[\s:;.°º#/(\-]|n[°º]|fax)*)"
     r"\+?\(?\d(?:[ ()+./\-–]{0,3}\d){6,}")
-_INTERNATIONAL_PHONE = re.compile(r"\+ ?56(?:[ ().\-]{0,2}\d){8,9}(?!\d)")
+_INTERNATIONAL_PHONE = re.compile(r"\+ ?56(?:[ ().\-]{0,2}\d){8,10}(?!\d)")
 _SPACED_MOBILE = re.compile(r"(?<![\w.\-/,$+])(?:56[ \-]?)?9[ .\-]\d{4}[ .\-]?\d{4}(?![\w\-/]|[.,]\d)")
-_BARE_MOBILE = re.compile(r"(?<![\w.\-/,$+])(?:56)?9\d{8}(?![\w\-/]|[.,]\d)")
+_BARE_MOBILE = re.compile(r"(?<![\w.\-/,$+])(?:56)?9\d{8}(?![\w\-]|[.,]\d)")
 _BEFORE_A_CODE = re.compile(r"(?i)(?:\b(?:c[oó]d(?:igo)?|sku|id|ref|modelo|serie|parte|[ií]tem|folio|oc)\b|\$)[\s.:#°º]*$")
 
 

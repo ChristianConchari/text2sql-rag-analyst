@@ -221,6 +221,21 @@ def test_concurrent_calls_share_one_copy(db):
     pytest.param('SELECT t."main"."oc_lineas" FROM oc_lineas', "whole_row_reference", id="catalog_qualified_row"),
     pytest.param("SELECT (main.oc_lineas).EspecificacionProveedor AS x FROM oc_lineas", "whole_row_reference",
                  id="field_of_qualified_row"),
+    pytest.param("SELECT s FROM (oc_lineas) s", "whole_row_reference", id="parenthesized_table_row"),
+    pytest.param("SELECT s['EspecificacionComprador'] FROM (oc_lineas) s", "whole_row_reference",
+                 id="parenthesized_table_subscript"),
+    pytest.param("SELECT struct_extract(s, 'EspecificacionProveedor') FROM (oc_lineas) s", "whole_row_reference",
+                 id="parenthesized_table_struct_extract"),
+    pytest.param("SELECT to_json(s)->>'EspecificacionProveedor' FROM (oc_lineas) AS s", "whole_row_reference",
+                 id="parenthesized_table_to_json"),
+    pytest.param("SELECT unnest(s) FROM (oc_lineas) s", "whole_row_reference", id="parenthesized_table_unnest"),
+    pytest.param("SELECT p FROM oc_lineas POSITIONAL JOIN (oc_lineas) p", "whole_row_reference",
+                 id="parenthesized_table_positional_join"),
+    pytest.param("SELECT x FROM (oc_lineas) AS s, LATERAL (SELECT s) AS x", "whole_row_reference",
+                 id="parenthesized_table_through_lateral"),
+    pytest.param("SELECT s FROM (oc_lineas USING SAMPLE 2) s", "whole_row_reference", id="parenthesized_table_sample"),
+    pytest.param("WITH c AS (SELECT s FROM (oc_lineas) s) SELECT c.s FROM c", "whole_row_reference",
+                 id="parenthesized_table_in_cte"),
 ])
 def test_columns_cannot_be_read_without_naming_them(db, sql, code):
     r = generate(db, sql)
@@ -247,6 +262,12 @@ PERSONAL_DATA = [
     ("Celular 987654321", "987654321"),
     ("coordinar con Ana Soto 987654322", "987654322"),
     ("consultas 9 8765 4323 en la tarde", "8765 4323"),
+    ("Móvil: 9- 87654324", "87654324"),
+    ("Contacto: 22345671", "22345671"),
+    ("Teléfono: (+56 2) 2345 - 6772", "2345 - 6772"),
+    ("Fono; 223456773", "223456773"),
+    ("avisar a Ana Soto 987654325/(anexo)", "987654325"),
+    ("numero +56 41 41 234567", "234567"),
 ]
 ORDINARY_TEXT = [
     "Orden 4168-1179-SE22 de la licitación 1057489-23-LE26",
@@ -286,6 +307,15 @@ def test_codes_and_quantities_in_text_survive(db):
     insert_texts(db, ORDINARY_TEXT)
     r = generate(db, "SELECT Nombre FROM oc_lineas ORDER BY Codigo")
     assert [stored for (stored,) in r.rows] == ORDINARY_TEXT
+
+
+def test_rut_of_the_public_buying_body_is_kept(db):
+    con = duckdb.connect(str(db))
+    con.execute("alter table oc_lineas add column RutUnidadCompra varchar")
+    con.execute("update oc_lineas set RutUnidadCompra = '61.000.000-0'")
+    con.close()
+    r = generate(db, "SELECT DISTINCT RutUnidadCompra FROM oc_lineas")
+    assert r.rows == [("61.000.000-0",)], r.attempts[0]
 
 
 def test_name_with_any_unconfirmed_row_is_masked_on_every_row(db):

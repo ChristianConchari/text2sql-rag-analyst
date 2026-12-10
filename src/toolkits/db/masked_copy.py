@@ -2,9 +2,9 @@
 
 The copy holds only `policy.allowed_tables`, without `policy.blocked_columns`. A value of `policy.mask_column` is
 stored as `MASK` unless `policy.flag_column` is FALSE on every row with that (trimmed) value: one row that is TRUE
-or NULL masks them all. In every text column, e-mails, RUTs and phone numbers are replaced (see text_scrubber.py
-for what it misses). What was replaced is not in the file, so no query shape, statistics function or plan dump can
-bring it out.
+or NULL masks them all. In every text column but `UNSCRUBBED_COLUMNS`, e-mails, RUTs and phone numbers are replaced
+(see text_scrubber.py for what it misses). What was replaced is not in the file, so no query shape, statistics
+function or plan dump can bring it out.
 
 It lives in a 0700 directory next to the source. Its name encodes the source file's state, the policy and the code
 of the masking rules, so a change in any of them builds a new copy and deletes the previous ones. A build writes to
@@ -33,6 +33,7 @@ CACHE_DIR_NAME = ".masked_cache"
 KEY_LENGTH = 16
 RULES_FINGERPRINT = hashlib.sha256(Path(__file__).read_bytes() + Path(text_scrubber.__file__).read_bytes()).hexdigest()
 SCRUB_CACHE_SIZE = 100_000   # order-level texts repeat on every line of the order
+UNSCRUBBED_COLUMNS = frozenset({"rutunidadcompra"})   # RUT of the public buying body: not personal data
 
 _Connection = TypeVar("_Connection")
 _lock = threading.Lock()
@@ -121,7 +122,7 @@ def _masked(column: str, base: str, policy: Policy) -> str:
 
 def _scrubbed(column: str, kind: str) -> str:
     name = _identifier(column)
-    if kind != "VARCHAR":
+    if kind != "VARCHAR" or column.lower() in UNSCRUBBED_COLUMNS:
         return name
     pattern = _literal(text_scrubber.MAY_CONTAIN_PERSONAL_DATA)
     return f"case when regexp_matches({name}, {pattern}) then scrub_text({name}) else {name} end as {name}"
