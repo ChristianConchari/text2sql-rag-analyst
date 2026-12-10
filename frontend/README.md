@@ -1,7 +1,7 @@
 # Frontend
 
 Angular 22 (standalone components, signals, zoneless), Angular Material (M3 theme mapped to the design tokens),
-Vitest. The design reference is `../docs/ui-design/`.
+Vitest.
 
 ```bash
 nvm use                      # Node 24.22.3 (.nvmrc); Angular 22 needs >= 24.15

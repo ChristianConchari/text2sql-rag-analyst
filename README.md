@@ -6,6 +6,8 @@ Built as the final project for *Procesamiento de Lenguaje Natural III* (Master o
 
 - **Technical Report (PDF, Spanish):** [docs/informe_tecnico.pdf](docs/informe_tecnico.pdf)
 
+> **Note:** the technical report (PDF) describes the version delivered for the course (commit `69fece0`). Masking of personal data has since been redesigned: `masking.py` was removed and model-generated SQL now runs against a masked copy of the database (`masked_copy.py`).
+
 ![Demo: SQL generator-verifier loop, verified law citations, and refusal guardrail](docs/assets/demo.gif)
 
 *Live demo: (1) SQL route catching and repairing a 2.2x order-grain overcount, (2) legal RAG route returning a verified article citation, and (3) refusal guardrail blocking a destructive prompt without invoking tools.*
@@ -297,6 +299,7 @@ text2sql-rag-analyst/
 - **Small sets, single machine:** All real-model numbers come from one RTX 4070 SUPER workstation over bounded sets ($n = 40$ SQL, $n = 25$ docs). The `eval/baseline_*.yaml` files are an earlier proxy baseline (full schema, no tools), not `qwen2.5-coder:14b`.
 - **Unvalidated gold references:** Reference SQL queries and gold article lists were authored with assistant support and have not been audited by a Chilean public-procurement lawyer or domain specialist.
 - **Natural-person heuristic:** A supplier is treated as a natural person when `RutSucursal < 50,000,000` (Chilean SII convention, not directly verifiable from the dataset). Unparseable RUTs and rows missing the flag are masked fail-closed.
+- **Free text:** person names and addresses written inside free-text columns are not detected. E-mails, phone numbers and RUTs are matched by pattern, so some unusual formats get through.
 - **Additional data source (not loaded):** Monthly *Compra Ágil* quotations (`COT_{year}-{month}.zip`, joining via `CodigoOC`) contain representative names, e-mails, and phone numbers in free text; if loaded in the future, drop or mask those fields at ingestion time and never commit raw extracts.
 
 ---
