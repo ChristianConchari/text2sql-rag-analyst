@@ -17,7 +17,8 @@ Rules (violation code -> why):
   not_select                         only SELECT/WITH...SELECT/UNION; DDL, DML, COPY, ATTACH, SET, ... never run
   forbidden_statement                a forbidden statement type nested anywhere (e.g. SELECT ... INTO)
   blocked_function                   file/network/env access: read_*, *_scan, glob, getenv, duckdb_*, COLUMNS(...), ...
-  table_function_or_file_source      FROM read_csv('x') or FROM 'file.csv' (DuckDB replacement scan)
+  table_function_or_file_source      a FROM/JOIN/LATERAL source other than a table name, subquery or UNNEST: table
+                                     functions (read_csv('x'), LATERAL f(...)) can read around the table allow-list
   table_not_allowed                  table is neither in policy.allowed_tables nor a CTE defined in the query
   qualified_table_not_allowed        db.table / catalog.db.table could reach another attached database
   blocked_column                     personal-data columns listed in the policy
@@ -162,8 +163,9 @@ def _forbidden_statement_violations(tree: exp.Expression) -> list[str]:
 def _function_violations(tree: exp.Expression) -> list[str]:
     found: list[str] = []
     for node in tree.walk():
-        if isinstance(node, exp.Table) and not isinstance(node.this, exp.Identifier):
-            found.append("table_function_or_file_source")   # read_csv('x') in FROM, or FROM 'file.csv'
+        if ((isinstance(node, exp.Table) and not isinstance(node.this, exp.Identifier))
+                or (isinstance(node, (exp.From, exp.Join, exp.Lateral)) and not _is_allowed_source(node.this))):
+            found.append("table_function_or_file_source")
         if isinstance(node, exp.Func):
             name = (node.name if isinstance(node, exp.Anonymous) else node.sql_name()).lower()
             if name in BLOCKED_FUNCTIONS or BLOCKED_FUNCTION_RE.match(name):
@@ -171,6 +173,17 @@ def _function_violations(tree: exp.Expression) -> list[str]:
         if isinstance(node, exp.Columns):
             found.append("blocked_function: columns")
     return found
+
+
+def _is_allowed_source(source: exp.Expression) -> bool:
+    """Allow-list for what may follow FROM/JOIN/LATERAL. Table names are checked by `_table_violations`."""
+    if isinstance(source, exp.Table):
+        return isinstance(source.this, exp.Identifier)
+    if isinstance(source, exp.Subquery):
+        return isinstance(source.this, exp.Query) or _is_allowed_source(source.this)   # or `FROM (tbl)`
+    if isinstance(source, exp.Lateral):
+        return _is_allowed_source(source.this)
+    return isinstance(source, exp.Unnest)   # expands a list already in the row; reads no table
 
 
 def _table_violations(tree: exp.Expression, policy: Policy) -> tuple[list[str], set[str]]:

@@ -33,8 +33,10 @@ def _identifier(name: str) -> str:
 
 def _create_masked_views(con: duckdb.DuckDBPyConnection, policy: Policy) -> None:
     """Shadow every allowed table with its masked temp view; raises SQLExecutionError if any cannot be created."""
-    if not policy.mask_column or not policy.flag_column:
+    if not policy.mask_column:
         return
+    if not policy.flag_column:
+        raise SQLExecutionError("cannot create masked view: the policy has a mask column but no flag column")
     try:
         catalog = con.execute("select current_database()").fetchone()[0]
         for table in policy.allowed_tables:

@@ -75,6 +75,40 @@ def test_qualified_reference_to_the_base_table_is_rejected(table):
     assert not v.ok and v.violations[0].startswith("qualified_table_not_allowed")
 
 
+@pytest.mark.parametrize("sql", [
+    pytest.param("SELECT NombreProveedor FROM LATERAL json_execute_serialized_sql(json_serialize_sql("
+                 "'SELECT NombreProveedor FROM main.oc_lineas'))", id="serialized_sql"),
+    pytest.param("SELECT bin FROM LATERAL histogram_values(current_database() || '.main.oc_lineas', NombreProveedor)",
+                 id="histogram_values"),
+    pytest.param("SELECT h.bin FROM oc_lineas, LATERAL histogram_values(current_database() || '.main.oc_lineas', "
+                 "NombreProveedor) h", id="comma_join"),
+    pytest.param("SELECT h.bin FROM oc_lineas JOIN LATERAL histogram_values(current_database() || '.main.oc_lineas', "
+                 "NombreProveedor) h ON true", id="explicit_join"),
+    pytest.param("SELECT bin FROM LATERAL (histogram_values(current_database() || '.main.oc_lineas', "
+                 "NombreProveedor))", id="parenthesized"),
+])
+def test_lateral_function_source_is_rejected_before_running(db, sql):
+    r = generate(db, sql)
+    assert r.status != "ok" and not r.rows, r.rows
+    assert "table_function_or_file_source" in verify(sql, POLICY).violations
+
+
+@pytest.mark.parametrize("sql", [
+    "SELECT s.Codigo FROM oc_lineas a, LATERAL (SELECT a.Codigo) s",
+    "WITH t AS (SELECT Codigo FROM oc_lineas) SELECT Codigo FROM (t)",
+])
+def test_subquery_and_cte_sources_still_run(db, sql):
+    r = generate(db, sql)
+    assert r.status == "ok" and r.rows, r.attempts[0]
+
+
+def test_query_does_not_run_with_a_mask_column_but_no_flag_column(db):
+    r = Text2SQLPipeline(FakeLLM(["```sql\nSELECT NombreProveedor FROM oc_lineas\n```"]),
+                         replace(POLICY, flag_column=None), db, "sys", max_retries=0).generate_sql("q")
+    assert r.status != "ok" and not r.rows, r.rows
+    assert "masked view" in str(r.attempts[0])
+
+
 def test_query_does_not_run_when_the_view_cannot_be_created(db):
     broken = replace(POLICY, flag_column="no_such_column")
     with pytest.raises(SQLExecutionError, match="masked view"):
