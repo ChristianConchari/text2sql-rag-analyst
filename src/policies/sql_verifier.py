@@ -135,8 +135,7 @@ def verify(sql: str, policy: Policy, dialect: str = DEFAULT_DIALECT, critic: boo
 
     masking = prepare_masking(tree, policy)
     return Verdict(True, sql=tree.sql(dialect=dialect), warnings=warnings + masking.warnings,
-                   masked_columns=masking.masked_columns,
-                   flag_column=policy.flag_column if masking.masked_columns else None, advisory=advisory)
+                   masked_columns=masking.masked_columns, flag_column=masking.flag_column, advisory=advisory)
 
 
 def _comment_violations(sql: str, dialect: str) -> list[str]:
