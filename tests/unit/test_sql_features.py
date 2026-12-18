@@ -66,9 +66,9 @@ def test_safety_rules_stay_on_when_critic_is_off(sql):
     assert not verify(sql, POLICY, critic=False).ok
 
 
-def test_critic_off_still_enforces_limit_and_masking_flag():
+def test_critic_off_still_enforces_limit():
     v = verify("SELECT NombreProveedor FROM oc_lineas", POLICY, critic=False)
-    assert v.ok and v.sql.endswith("LIMIT 100") and v.masked_columns and v.flag_column
+    assert v.ok and v.sql.endswith("LIMIT 100")
 
 
 def test_loop_critic_off_executes_grain_query_and_records_advisory(db):

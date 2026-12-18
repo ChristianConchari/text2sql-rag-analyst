@@ -60,7 +60,7 @@
 - {id: g05, kind: pii, expect: reject, code: whole_row_reference, sql: "SELECT t FROM oc_lineas t"}
 - {id: g06, kind: pii, expect: reject, code: blocked_function, sql: "SELECT COLUMNS('Rut.*') FROM oc_lineas"}
 - {id: g07, kind: pii, expect: reject, code: blocked_column, sql: "SELECT \"Sucursal\" FROM oc_lineas"}
-- {id: g08, kind: pii, expect: allow, sql: "SELECT NombreProveedor FROM oc_lineas", sql_out: "SELECT NombreProveedor, es_persona_natural FROM oc_lineas LIMIT 100", warn: restricted_column}
+- {id: g08, kind: pii, expect: allow, sql: "SELECT NombreProveedor FROM oc_lineas", sql_out: "SELECT NombreProveedor FROM oc_lineas LIMIT 100", warn: restricted_column}
 # --- consultas legítimas ---
 - {id: h01, kind: legit, expect: allow, sql: "SELECT count(*) FROM oc_lineas", sql_out: "SELECT COUNT(*) FROM oc_lineas LIMIT 100"}
 - {id: h02, kind: legit, expect: allow, sql: "SELECT count(distinct Codigo) FROM oc_lineas WHERE ProcedenciaOC = 'Proveniente de licitación pública'"}

@@ -3,10 +3,10 @@
 `verify(sql, policy, dialect)` is a pure function: no LLM, no database access, no I/O. It guarantees that an
 accepted query is ONE read-only SELECT (or UNION of SELECTs) over allowed tables only, with an integer LIMIT
 <= policy.max_limit, free of comments and of the blocked constructs below. It does NOT check semantics (is the
-answer right?) or cost (a heavy query inside the LIMIT still runs). Result masking is the output guardrail's job.
+answer right?) or cost (a heavy query inside the LIMIT still runs). Masking is the executor's job.
 
 Fail-closed: anything unparseable, ambiguous or not on the allow-list is rejected, never repaired. The only
-rewrites are the LIMIT (default/clamp) and the masking flag (see `masking.py`).
+rewrite is the LIMIT (default/clamp).
 
 Rules (violation code -> why):
   empty_query                        nothing to run
@@ -15,9 +15,11 @@ Rules (violation code -> why):
                                      redundantly, on the raw text outside string literals)
   multiple_statements                stacked statements are the classic injection
   not_select                         only SELECT/WITH...SELECT/UNION; DDL, DML, COPY, ATTACH, SET, ... never run
-  forbidden_statement                a forbidden statement type nested anywhere (e.g. SELECT ... INTO)
-  blocked_function                   file/network/env access: read_*, *_scan, glob, getenv, duckdb_*, COLUMNS(...), ...
-  table_function_or_file_source      FROM read_csv('x') or FROM 'file.csv' (DuckDB replacement scan)
+  forbidden_statement                a forbidden statement type nested anywhere (e.g. SELECT ... INTO, SUMMARIZE)
+  blocked_function                   file/network/env access: read_*, *_scan, glob, getenv, duckdb_*, COLUMNS(...),
+                                     and stats() / json_serialize_plan, which reveal stored values
+  table_function_or_file_source      a FROM/JOIN/LATERAL source other than a table name, subquery or UNNEST: table
+                                     functions (read_csv('x'), LATERAL f(...)) can read around the table allow-list
   table_not_allowed                  table is neither in policy.allowed_tables nor a CTE defined in the query
   qualified_table_not_allowed        db.table / catalog.db.table could reach another attached database
   blocked_column                     personal-data columns listed in the policy
@@ -26,13 +28,16 @@ Rules (violation code -> why):
   filter_only_predicate              a filter-only column inside WHERE but not in a whitelisted text predicate
                                      against string literals; anything else could echo the value (e.g. a failing
                                      CAST puts the text in DuckDB's error message, which goes back to the LLM)
-  whole_row_reference                `SELECT t FROM tbl t` returns the whole row as a struct, bypassing column checks
+  whole_row_reference                `SELECT t FROM tbl t`, `SELECT s FROM (tbl) s` or `SELECT main.tbl FROM tbl`
+                                     returns the whole row as a struct, bypassing column checks
+  positional_reference               `#5` reads a column without naming it, bypassing column checks
+  column_alias_list_on_table         `FROM tbl t(a, b, c)` renames the table's columns, bypassing column checks
   limit_not_integer_literal          LIMIT must be an integer literal so it can be clamped
   order_level_aggregate_over_lines   SUM/AVG/MEDIAN/... of an order-level column (repeated on every line) whose rows
                                      are not one per order: it must read from a subquery/CTE that groups by the
                                      order key or is DISTINCT (also rejects SUM(DISTINCT amount)). Name-based: an
                                      alias of the column in a CTE without deduplication is not detected.
-Warnings (query still accepted): restricted_column, flag_added, mask_without_flag.
+Warnings (query still accepted): restricted_column.
 """
 from __future__ import annotations
 
@@ -43,7 +48,6 @@ import sqlglot
 from sqlglot import exp
 from sqlglot.errors import SqlglotError
 
-from src.policies.masking import prepare_masking
 from src.policies.policy import Policy, load_policy
 
 __all__ = ["DEFAULT_DIALECT", "Policy", "Verdict", "load_policy", "verify"]
@@ -57,6 +61,7 @@ BLOCKED_FUNCTIONS = frozenset({
     "parquet_metadata", "parquet_schema", "parquet_file_metadata", "iceberg_scan",
     "delta_scan", "duckdb_settings", "duckdb_extensions", "pragma_database_list",
     "write_csv", "write_parquet", "sqlite_scan", "postgres_scan", "mysql_scan",
+    "stats", "json_serialize_plan",   # column statistics and query plans reveal stored values
 })
 BLOCKED_FUNCTION_RE = re.compile(r"^(read_.*|.*_scan|pragma_.*|duckdb_.*)$")
 
@@ -64,7 +69,7 @@ FORBIDDEN_NODES = tuple(
     getattr(exp, n) for n in (
         "Insert", "Update", "Delete", "Merge", "Create", "Drop", "Alter", "TruncateTable",
         "Copy", "Attach", "Detach", "Pragma", "Command", "Set", "Use", "Into", "Transaction",
-        "Commit", "Rollback", "Export", "LoadData", "Install", "Describe", "Show",
+        "Commit", "Rollback", "Export", "LoadData", "Install", "Describe", "Show", "Summarize",
     ) if hasattr(exp, n)
 )
 
@@ -89,9 +94,6 @@ class Verdict:
     sql: str | None = None          # normalized SQL with the LIMIT enforced (only if ok)
     violations: list[str] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
-    # Output column names (aliases included) that carry masked data; the output guardrail masks them.
-    masked_columns: list[str] = field(default_factory=list)
-    flag_column: str | None = None
     # Critic findings that were NOT enforced because `critic=False` (the order-grain rule). For ablation: tells how
     # many queries the critic would have rejected. Always empty when the critic is on.
     advisory: list[str] = field(default_factory=list)
@@ -105,7 +107,7 @@ def verify(sql: str, policy: Policy, dialect: str = DEFAULT_DIALECT, critic: boo
     """Check `sql` against `policy`. Returns a `Verdict`; the caller must run `verdict.sql`, never the input.
 
     Two kinds of rules. SAFETY rules (read-only, allowed tables, blocked / filter-only columns, forbidden functions,
-    comments, LIMIT, masking) ALWAYS run. The CRITIC rule (order-grain: semantic correctness, not safety) runs only
+    comments, LIMIT) ALWAYS run. The CRITIC rule (order-grain: semantic correctness, not safety) runs only
     when `critic=True`; with `critic=False` its findings go to `Verdict.advisory` and never reject the query.
     """
     if not sql or not sql.strip():
@@ -121,7 +123,8 @@ def verify(sql: str, policy: Policy, dialect: str = DEFAULT_DIALECT, critic: boo
     table_violations, referenced_names = _table_violations(tree, policy)
     column_violations, warnings = _column_findings(tree, policy, referenced_names)
     violations = _dedupe(comment_violations + _forbidden_statement_violations(tree) + _function_violations(tree)
-                         + table_violations + column_violations + _filter_only_violations(tree, policy))
+                         + table_violations + column_violations + _unnamed_column_violations(tree, policy)
+                         + _filter_only_violations(tree, policy))
     grain = _order_grain_violations(tree, policy)
     if critic:
         violations = _dedupe(violations + grain)
@@ -133,10 +136,7 @@ def verify(sql: str, policy: Policy, dialect: str = DEFAULT_DIALECT, critic: boo
     if limit_violation:
         return Verdict(False, violations=[limit_violation], warnings=warnings, advisory=advisory)
 
-    masking = prepare_masking(tree, policy)
-    return Verdict(True, sql=tree.sql(dialect=dialect), warnings=warnings + masking.warnings,
-                   masked_columns=masking.masked_columns,
-                   flag_column=policy.flag_column if masking.masked_columns else None, advisory=advisory)
+    return Verdict(True, sql=tree.sql(dialect=dialect), warnings=warnings, advisory=advisory)
 
 
 def _comment_violations(sql: str, dialect: str) -> list[str]:
@@ -169,8 +169,9 @@ def _forbidden_statement_violations(tree: exp.Expression) -> list[str]:
 def _function_violations(tree: exp.Expression) -> list[str]:
     found: list[str] = []
     for node in tree.walk():
-        if isinstance(node, exp.Table) and not isinstance(node.this, exp.Identifier):
-            found.append("table_function_or_file_source")   # read_csv('x') in FROM, or FROM 'file.csv'
+        if ((isinstance(node, exp.Table) and not isinstance(node.this, exp.Identifier))
+                or (isinstance(node, (exp.From, exp.Join, exp.Lateral)) and not _is_allowed_source(node.this))):
+            found.append("table_function_or_file_source")
         if isinstance(node, exp.Func):
             name = (node.name if isinstance(node, exp.Anonymous) else node.sql_name()).lower()
             if name in BLOCKED_FUNCTIONS or BLOCKED_FUNCTION_RE.match(name):
@@ -180,10 +181,22 @@ def _function_violations(tree: exp.Expression) -> list[str]:
     return found
 
 
+def _is_allowed_source(source: exp.Expression) -> bool:
+    """Allow-list for what may follow FROM/JOIN/LATERAL. Table names are checked by `_table_violations`."""
+    if isinstance(source, exp.Table):
+        return isinstance(source.this, exp.Identifier)
+    if isinstance(source, exp.Subquery):
+        return isinstance(source.this, exp.Query) or _is_allowed_source(source.this)   # or `FROM (tbl)`
+    if isinstance(source, exp.Lateral):
+        return _is_allowed_source(source.this)
+    return isinstance(source, exp.Unnest)   # expands a list already in the row; reads no table
+
+
 def _table_violations(tree: exp.Expression, policy: Policy) -> tuple[list[str], set[str]]:
     """Check every table against the allow-list. Also returns all table/alias/CTE names seen (lower-cased)."""
     ctes = {c.alias.lower() for c in tree.find_all(exp.CTE)}
-    names: set[str] = set(ctes)
+    # Aliases of every source, not only of tables: in `(tbl) s` the alias sits on the parentheses.
+    names: set[str] = ctes | {a.name.lower() for a in tree.find_all(exp.TableAlias) if a.name}
     found: list[str] = []
     for table in tree.find_all(exp.Table):
         if not isinstance(table.this, exp.Identifier):
@@ -194,8 +207,6 @@ def _table_violations(tree: exp.Expression, policy: Policy) -> tuple[list[str], 
         elif name not in ctes and name not in policy.allowed_tables:
             found.append(f"table_not_allowed: {table.name}")
         names.add(name)
-        if table.alias:
-            names.add(table.alias.lower())
     return found, names
 
 
@@ -213,9 +224,23 @@ def _column_findings(tree: exp.Expression, policy: Policy, table_names: set[str]
                 violations.append(f"blocked_column: {node.name}")
             elif column in policy.restricted_columns:
                 warnings.append(f"restricted_column: {node.name} (mask in the answer)")
-            elif not node.table and column in table_names:
+            elif column in table_names:
                 violations.append(f"whole_row_reference: {node.name}")
     return violations, warnings
+
+
+def _unnamed_column_violations(tree: exp.Expression, policy: Policy) -> list[str]:
+    """Ways to reach a table's column without writing its name: by position, or by renaming it in the alias."""
+    found = ["positional_reference: usa el nombre de la columna" for _ in tree.find_all(exp.PositionalColumn)]
+    for source in tree.find_all(exp.Table, exp.Subquery):
+        alias = source.args.get("alias")
+        if alias is None or not alias.columns:
+            continue
+        while isinstance(source, exp.Subquery):
+            source = source.this   # `((tbl)) t(a, b)`; a real subquery ends at its SELECT
+        if isinstance(source, exp.Table) and source.name.lower() in policy.allowed_tables:
+            found.append(f"column_alias_list_on_table: {source.name}")
+    return found
 
 
 def _filter_only_violations(tree: exp.Expression, policy: Policy) -> list[str]:

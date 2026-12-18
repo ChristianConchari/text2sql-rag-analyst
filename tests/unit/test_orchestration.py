@@ -115,9 +115,9 @@ def test_loop_declined():
     assert r.status == "declined" and "enero" in r.reason
 
 
-def test_loop_masks_natural_persons_with_flag_rewrite(db):
+def test_loop_masks_natural_persons(db):
     llm = FakeLLM([sql_block("SELECT NombreProveedor, totalLineaNeto FROM oc_lineas ORDER BY totalLineaNeto")])
-    r = run_sql_loop("q", llm, POLICY, lambda s: run_query(db, s), "sys")
+    r = run_sql_loop("q", llm, POLICY, lambda s: run_query(db, s, policy=POLICY), "sys")
     assert r.status == "ok"
     names = [row[0] for row in r.rows]
     assert names == [MASK, MASK, "Empresa SA"]       # null flag and true flag masked, false flag shown

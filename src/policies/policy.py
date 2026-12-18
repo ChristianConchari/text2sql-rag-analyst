@@ -26,7 +26,7 @@ class Policy:
     order_level_columns: frozenset[str] = frozenset()  # repeated on every line of an order: never SUM/AVG over lines
     order_key: str | None = None                         # column that identifies the order (deduplicate by it)
     mask_column: str | None = None   # column whose values are masked for natural persons
-    flag_column: str | None = None   # per-row flag that decides the masking (travels with mask_column)
+    flag_column: str | None = None   # per-row flag: only FALSE shows mask_column
 
 
 def _lower_set(values: list[str] | None) -> frozenset[str]:
